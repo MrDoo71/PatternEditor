@@ -649,11 +649,12 @@ function drawPattern( dataAndConfig, ptarget, graphOptions )
     {
         const svg = targetdiv.select("svg.pattern-drawing").node();
         controls.append("span")
+            .attr("class", "dimensions")
             .text( " " + svg.getAttribute("width") + " x " + svg.getAttribute("height") );
     }        
 
     if ( ! options.interactive )
-        return;
+        return pattern;
 
     let errorFound = false;
     let firstDrawingObject;
@@ -699,6 +700,8 @@ function drawPattern( dataAndConfig, ptarget, graphOptions )
             focusDrawingObject(firstDrawingObject, true, options);
         }
     }
+
+    return pattern;
 }
 
 
@@ -924,13 +927,26 @@ function doControls( graphdiv, editorOptions, pattern )
         
         const downloadFunction = function() {
             const serializer = new XMLSerializer();
-            const xmlString = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + serializer.serializeToString( graphdiv.select("svg.pattern-drawing").node() );
+            const svg = graphdiv.select("svg.pattern-drawing").node().cloneNode( true );
+            svg.querySelectorAll("g.outline-warning").forEach( w => w.remove() ); //on-screen only
+            for ( const a of [ "width", "height" ] ) //always download at full size, even if showing fit to page
+            {
+                if ( svg.hasAttribute( "data-orig-" + a ) )
+                    svg.setAttribute( a, svg.getAttribute( "data-orig-" + a ) );
+                svg.removeAttribute( "data-orig-" + a );
+            }
+            const xmlString = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + serializer.serializeToString( svg );
             const imgData = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xmlString);
             
+            const isPrintLayout = svg.classList.contains("nested");
+
             d3.select(this)
                 .attr( "href-lang", "image/svg+xml; charset=utf-8" )
                 .attr( "href", imgData )
-                .attr( "download", pattern.patternNumberAndName +  ( editorOptions.targetPiece.name ? " - " + editorOptions.targetPiece.name : "" ) + " " + pattern.getDate() + ".svg" );
+                .attr( "download", pattern.patternNumberAndName 
+                                   + ( editorOptions.targetPiece.name ? " - " + editorOptions.targetPiece.name : "" ) 
+                                   + ( isPrintLayout ? " print layout " + svg.getAttribute("width") : "" ) //the roll width
+                                   + " " + pattern.getDate() + ".svg" );
         };
 
         //downloadLink
@@ -939,7 +955,33 @@ function doControls( graphdiv, editorOptions, pattern )
                 .html( '<i class="fa-solid fa-download"></i> Download' )
                 .attr("title","Download")
                 .on("click", downloadFunction );
-    }    
+
+        if ( editorOptions.targetPiece === "all" )
+        {
+            const downloadOutlinesFunction = function() {
+                const xmlString = pattern.outlinesSVG();
+                if ( ! xmlString )
+                    return;
+
+                const imgData = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xmlString);
+
+                d3.select(this)
+                    .attr( "href-lang", "image/svg+xml; charset=utf-8" )
+                    .attr( "href", imgData )
+                    .attr( "download", pattern.patternNumberAndName + " outlines " + pattern.getDate() + ".svg" );
+            };
+
+            //downloadOutlinesLink
+            controls.append("a")
+                    .attr("class", "btn btn-default download-outlines")
+                    .html( '<i class="fa-solid fa-download"></i> Outlines' )
+                    .attr("title","Download just the cutting outlines, e.g. for nesting")
+                    .on("click", downloadOutlinesFunction );
+
+            if ( typeof Worker === "function" )
+                doPrintLayoutControls( graphdiv, controls, editorOptions, pattern );
+        }
+    }
 
     if ( editorOptions.interactive )
     {
@@ -1059,6 +1101,158 @@ function doControls( graphdiv, editorOptions, pattern )
     } //wallpapers button    
 
     return controls;
+}
+
+
+//An optional mode for the download view, in which the pieces are nested (arranged) to use as little of a roll 
+//of paper as possible. The nested layout replaces the pattern drawing, so the size and download buttons apply to it. 
+//editorOptions.printWidth: the default printable roll width in mm.
+//editorOptions.updatePrintWidth: if set, the action to callback (with printWidth) when the user changes the width.
+function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
+{
+    let nesting;
+    let patternSvg; //the pattern drawing, while the layout is shown in its place
+
+    const modeGrp = controls.append("div").attr("class","btn-group print-layout-mode").attr("style","margin-right:16px");
+    const patternButton = modeGrp.append("a")
+                                 .attr("class", "btn btn-primary")
+                                 .attr("title", "The pieces as drawn")
+                                 .html( 'Pattern' );
+    const layoutButton = modeGrp.append("a")
+                                .attr("class", "btn btn-default")
+                                .attr("title", "Arrange the pieces to use as little paper as possible")
+                                .html( 'Print layout' );
+
+    const layoutControls = controls.append("span")
+                                   .attr("class", "print-layout-controls")
+                                   .style("display", "none")
+                                   .style("margin-right", "16px");
+    layoutControls.append("label")
+                  .attr("title", "The printable width of your roll of paper")
+                  .text( "Roll width (mm) " );
+    const widthInput = layoutControls.append("input")
+                                     .attr("type", "number")
+                                     .attr("min", "100")
+                                     .attr("step", "1")
+                                     .style("width", "6em")
+                                     .property("value", editorOptions.printWidth || 914 );
+    const startButton = layoutControls.append("a")
+                                      .attr("class", "btn btn-default")
+                                      .attr("title", "Arrange the pieces again")
+                                      .html( '<i class="fa-solid fa-rotate"></i>' );
+    const stopButton = layoutControls.append("a")
+                                     .attr("class", "btn btn-default")
+                                     .attr("title", "Stop, and keep the best layout so far")
+                                     .html( '<i class="fa-solid fa-stop"></i>' );
+    const status = layoutControls.append("span").attr("class", "print-layout-status");
+
+    const isFitToPage = function() {
+        return $("a.display-fittopage").hasClass("btn-primary");
+    };
+
+    //Put svg in place of the drawing currently shown, keeping the fit to page setting.
+    const showSvg = function( svg ) {
+        const current = graphdiv.select("svg.pattern-drawing").node();
+        if (( ! current ) || ( current === svg ))
+            return;
+        current.replaceWith( svg );
+        for ( const a of [ "width", "height" ] )
+        {
+            if ( ! svg.hasAttribute( "data-orig-" + a ) )
+                svg.setAttribute( "data-orig-" + a, svg.getAttribute( a ) );
+            svg.setAttribute( a, isFitToPage() ? "90%" : svg.getAttribute( "data-orig-" + a ) );
+        }
+        controls.select("span.dimensions").text( " " + svg.getAttribute("data-orig-width") + " x " + svg.getAttribute("data-orig-height") );
+    };
+
+    const showLayout = function() {
+        if ( ! nesting?.best )
+            return;
+        const current = graphdiv.select("svg.pattern-drawing").node();
+        if ( current && ! current.classList.contains("nested") )
+            patternSvg = current;
+        showSvg( nesting.layoutSVG() );
+    };
+
+    const setStatus = function( text, isError ) {
+        status.text( " " + text );
+        status.style( "color", isError ? "#d00000" : null );
+    };
+
+    const describe = function() {
+        return Math.round( nesting.length() ) + "mm of roll, " + Math.round( 100 * nesting.density() ) + "% used.";
+    };
+
+    const setRunning = function( running ) {
+        startButton.classed( "disabled", running );
+        stopButton.classed( "disabled", ! running );
+    };
+
+    const start = function() {
+        nesting?.stop();
+        nesting = new Nesting( pattern, { width: Number( widthInput.property("value") ), rulers: true } );
+        setRunning( true );
+        setStatus( "Arranging " + nesting.pieces.length + " pieces..." );
+        nesting.start(
+            function() { //progress
+                setStatus( "Arranging " + nesting.pieces.length + " pieces... " + describe() );
+                showLayout();
+            },
+            function() { //finished
+                setRunning( false );
+                setStatus( describe() );
+                showLayout();
+            },
+            function( message ) {
+                setRunning( false );
+                setStatus( "Can't create a print layout. " + message, true );
+            } );
+    };
+
+    const stop = function() {
+        if ( ! nesting?.running )
+            return;
+        nesting.stop();
+        setRunning( false );
+        setStatus( nesting.best ? describe() : "Stopped." );
+    };
+
+    patternButton.on("click", function() {
+        stop();
+        patternButton.attr("class", "btn btn-primary");
+        layoutButton.attr("class", "btn btn-default");
+        layoutControls.style("display", "none");
+        if ( patternSvg )
+            showSvg( patternSvg );
+    });
+
+    layoutButton.on("click", function() {
+        patternButton.attr("class", "btn btn-default");
+        layoutButton.attr("class", "btn btn-primary");
+        layoutControls.style("display", null);
+        if (( nesting?.best ) && ( nesting.options.width === Number( widthInput.property("value") ) ))
+            showLayout();
+        else
+            start();
+    });
+
+    startButton.on("click", start );
+    stopButton.on("click", stop );
+
+    widthInput.on("change", function() {
+        const width = Number( widthInput.property("value") );
+        if (( ! isFinite( width ) ) || ( width < 100 ))
+            return;
+
+        editorOptions.printWidth = width;
+        if ( editorOptions.updatePrintWidth && ( typeof goGraph === "function" ) )
+        {
+            const kvpSet = newkvpSet(true);
+            kvpSet.add( 'printWidth', width );
+            goGraph( editorOptions.interactionPrefix + ':' + editorOptions.updatePrintWidth, fakeEvent(), kvpSet );
+        }
+        start();
+    });
 }
 
 
@@ -2220,8 +2414,11 @@ function drawMeasurementsTable( pattern, transformGroup2 )
 }
 
 
-function drawRulers( pattern, patternWidth, patternHeight, transformGroup2 )
+function drawRulers( pattern, patternWidth, patternHeight, transformGroup2, origin )
 {
+    //origin is the top left of the area being measured, by default the pattern's visible bounds
+    const minX = origin ? origin.x : pattern.visibleBounds.minX;
+    const minY = origin ? origin.y : pattern.visibleBounds.minY;
     const rulers = transformGroup2.append("g");
     rulers.attr("id","rulers");
     const xAxis = rulers.append("g");
@@ -2234,27 +2431,27 @@ function drawRulers( pattern, patternWidth, patternHeight, transformGroup2 )
     const tickSize = pattern.getPatternEquivalentOfMM(10);
     const step = pattern.units === "mm" ? 5 : 1;
     xAxis.append("line")
-        .attr("x1", pattern.visibleBounds.minX )
-        .attr("y1", pattern.visibleBounds.minY - tickSize )
-        .attr("x2", pattern.visibleBounds.minX + patternWidth )
-        .attr("y2", pattern.visibleBounds.minY - tickSize )
+        .attr("x1", minX )
+        .attr("y1", minY - tickSize )
+        .attr("x2", minX + patternWidth )
+        .attr("y2", minY - tickSize )
         .attr("stroke", colour)
         .attr("stroke-width", strokeWidth );
     for( let i=0; i<patternWidth; i+=step )
     {
         xAxis.append("line")
-                .attr("x1", i + pattern.visibleBounds.minX )
-                .attr("y1", pattern.visibleBounds.minY - tickSize )
-                .attr("x2", i + pattern.visibleBounds.minX )
-                .attr("y2", pattern.visibleBounds.minY - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ))
+                .attr("x1", i + minX )
+                .attr("y1", minY - tickSize )
+                .attr("x2", i + minX )
+                .attr("y2", minY - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ))
                 .attr("stroke", colour)
                 .attr("stroke-width", strokeWidth );
         if ( i % (10*step) === 0 )
         {
             xAxis.append("text")
                         .attr("class","labl")
-                        .attr("x", i + pattern.visibleBounds.minX + 0.25 * tickSize )
-                        .attr("y", pattern.visibleBounds.minY )
+                        .attr("x", i + minX + 0.25 * tickSize )
+                        .attr("y", minY )
                         .attr("font-size", fontSize )
                         .attr("fill", colour)
                         .text( i + ( i == 10*step ? " " + pattern.units : "" ) );
@@ -2265,27 +2462,27 @@ function drawRulers( pattern, patternWidth, patternHeight, transformGroup2 )
     //add scale marks 
     //units:cm - 1 mark per cm, so patternWidth marks every 10th mark add a label "10cm"
     yAxis.append("line")
-        .attr("x1", pattern.visibleBounds.minX - tickSize )
-        .attr("y1", pattern.visibleBounds.minY )
-        .attr("x2", pattern.visibleBounds.minX - tickSize )
-        .attr("y2", pattern.visibleBounds.minY + patternHeight )
+        .attr("x1", minX - tickSize )
+        .attr("y1", minY )
+        .attr("x2", minX - tickSize )
+        .attr("y2", minY + patternHeight )
         .attr("stroke",colour)
         .attr("stroke-width", strokeWidth );
     for( let i=0; i<patternHeight; i+=step )
     {
         yAxis.append("line")
-                .attr("x1", pattern.visibleBounds.minX - tickSize )
-                .attr("y1", i + pattern.visibleBounds.minY )
-                .attr("x2", pattern.visibleBounds.minX - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ) )
-                .attr("y2", i + pattern.visibleBounds.minY )
+                .attr("x1", minX - tickSize )
+                .attr("y1", i + minY )
+                .attr("x2", minX - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ) )
+                .attr("y2", i + minY )
                 .attr("stroke",colour)
                 .attr("stroke-width", strokeWidth );
         if ( ( i % (10*step) === 0 ) && ( i !== 0 ) )
             {
                 xAxis.append("text")
                             .attr("class","labl")
-                            .attr("x", pattern.visibleBounds.minX - 0.25 * tickSize )
-                            .attr("y", i + pattern.visibleBounds.minY - 0.25 * tickSize )
+                            .attr("x", minX - 0.25 * tickSize )
+                            .attr("y", i + minY - 0.25 * tickSize )
                             .attr("font-size", fontSize )
                             .attr("fill", colour)
                             .text( i + ( i == 10*step ? " " + pattern.units : "" ) );
@@ -2939,4 +3136,4 @@ function fakeEvent(location, x, y)
 }
 
 
-export{ PatternDrawing, doDrawings, doTable, drawPattern  };
+export{ PatternDrawing, doDrawings, doTable, drawPattern, Nesting  };

@@ -1361,7 +1361,8 @@ class Piece {
     }
 
 
-    svgPath( withSeamAllowance )
+    //If closed, then the path doesn't circle back over the first node, and ends with Z
+    svgPath( withSeamAllowance, closed )
     {
         if ( this.ignore )
             return;
@@ -1375,7 +1376,9 @@ class Piece {
         let path;
         let pn = this.detailNodes[ this.detailNodes.length -1 ];
 
-        for (let a = 0; a < this.detailNodes.length+1; a++) {  //+1 because we circle right around to the start
+        const nodesToVisit = closed ? this.detailNodes.length : this.detailNodes.length+1; //+1 because we circle right around to the start
+
+        for (let a = 0; a < nodesToVisit; a++) {
 
             const n = this.detailNodes[ ( a == this.detailNodes.length ) ? 0 : a ]; //circle back to the first object at the end. 
          
@@ -1412,11 +1415,128 @@ class Piece {
             pn = n;
         };
 
-        //TODO actually close the SVG path? 
+        if ( closed && path )
+            path += "Z";
 
         //console.log( "Path: " + path );
 
-        return path;        
+        return path;
+    }
+
+
+    //The closed line that this piece is cut along: the seam allowance if there is one, otherwise the seam line.
+    cuttingOutlinePath()
+    {
+        if ( this.ignore )
+            return;
+
+        if ( ! this.calculated )
+            this.calculate();
+
+        return this.svgPath( this.data.seamAllowance ? true : false, true );
+    }
+
+
+    //The cutting line as a polygon, i.e. an array of [x,y] in pattern units, with curves replaced by
+    //straight lines no more than tolerance (in pattern units) away.
+    cuttingPolygon( tolerance )
+    {
+        if ( this.ignore )
+            return;
+
+        return OutlineCheck.flatten( this.cuttingOutlinePath(), tolerance );
+    }
+
+
+    //Check that the cutting line doesn't cross or double back on itself, which would make it unusable for nesting.
+    //Returns { vertices, problems: [ { message, at } ] }, cached for as long as the cutting line is unchanged.
+    checkCuttingOutline()
+    {
+        if ( this.ignore )
+            return { problems: [] };
+
+        const d = this.cuttingOutlinePath();
+
+        if ( ( ! this.outlineCheck ) || ( this.outlineCheck.d !== d ) )
+        {
+            const pattern = this.drawing.pattern;
+            try {
+                this.outlineCheck = OutlineCheck.check( d, pattern.getPatternEquivalentOfMM(0.01), pattern.getPatternEquivalentOfMM(10) );
+            } catch ( e ) {
+                console.log( "Failed to check cutting outline of " + this.name, e );
+                this.outlineCheck = { problems: [] };
+            }
+            this.outlineCheck.d = d;
+        }
+
+        return this.outlineCheck;
+    }
+
+
+    //Highlight the piece and circle each problem with its cutting line. These are for display only and are
+    //removed from downloads.
+    drawOutlineWarnings( g )
+    {
+        const check = this.checkCuttingOutline();
+
+        if ( check.problems.length === 0 )
+            return;
+
+        const pattern = this.drawing.pattern;
+        const px = this.getStrokeWidth( false, false ); //1px on screen, or 0.4mm if life size
+        const radius = Math.max( pattern.getPatternEquivalentOfMM(15), 12 * px );
+        const fontSize = Math.max( pattern.getPatternEquivalentOfMM(6), 12 * px );
+
+        const warnings = g.append("g")
+                          .attr("class", "outline-warning");
+
+        warnings.append("path")
+                .attr("d", check.d )
+                .attr("fill", "rgba(255,0,0,0.12)" )
+                .attr("stroke", "#d00000" )
+                .attr("stroke-width", 2 * px )
+                .attr("stroke-dasharray", ( 6 * px ) + "," + ( 3 * px ) )
+                .append("title")
+                .text( this.name + ": " + check.problems.map( p => p.message ).join(", ") );
+
+        for ( const p of check.problems )
+        {
+            if ( ! p.at )
+                continue;
+
+            warnings.append("circle")
+                    .attr("cx", p.at.x )
+                    .attr("cy", p.at.y )
+                    .attr("r", radius )
+                    .attr("fill", "none" )
+                    .attr("stroke", "#d00000" )
+                    .attr("stroke-width", 2 * px );
+
+            warnings.append("text")
+                    .attr("x", p.at.x + radius * 1.1 )
+                    .attr("y", p.at.y )
+                    .attr("dominant-baseline", "middle" )
+                    .attr("font-size", fontSize )
+                    .attr("fill", "#d00000" )
+                    .attr("stroke", "white" ) //halo, for legibility over other lines
+                    .attr("stroke-width", fontSize / 5 )
+                    .attr("paint-order", "stroke" )
+                    .text( p.message );
+        }
+
+        //Problems without a location (e.g. the path not being closed) are shown by the piece name.
+        const unlocated = check.problems.filter( p => ! p.at );
+        if ( unlocated.length )
+        {
+            const bounds = new Bounds();
+            this.adjustBounds( bounds, false );
+            warnings.append("text")
+                    .attr("x", bounds.minX )
+                    .attr("y", bounds.minY - fontSize )
+                    .attr("font-size", fontSize )
+                    .attr("fill", "#d00000" )
+                    .text( unlocated.map( p => p.message ).join(", ") );
+        }
     }
 
 
@@ -1544,5 +1664,8 @@ class Piece {
             this.drawMarkings( g, editorOptions ); //label, grainline
             this.drawLabelsAlongSeamLine( g, useExportStyles );
         }
+
+        if ( ! editorOptions.thumbnail )
+            this.drawOutlineWarnings( g ); //last, so it is on top
     }
 }

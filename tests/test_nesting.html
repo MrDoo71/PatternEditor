@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+
+  <title>Test - nesting for printing</title>
+
+  <link rel="stylesheet" href="../../dist/css/kinoBootstrapCSS_ultra.css" type="text/css" />
+  <link rel="stylesheet" href="../../faf660/css/all.min.css" type="text/css" />
+  <link rel="stylesheet" href="../css/drawing.css" type="text/css" />
+  <link rel="stylesheet" href="test.css" type="text/css" />
+
+  <script src="https://code.jquery.com/jquery-3.4.1.slim.min.js"
+    integrity="sha256-pasqAKBDmFT4eHoN2ndd6lN370kFiGUFyTiUHWhU7k8=" crossorigin="anonymous"></script>
+  <script type="text/javascript" src="https://d3js.org/d3.v5.min.js"></script>
+  <script type="text/javascript" src="../node_modules/crypto-js/crypto-js.js"></script>
+
+  <style>
+    .graph { height: 300px; overflow: hidden; contain: paint; position: relative; border: 1px solid #ddd; margin-bottom: 8px; }
+    .nest-controls label { margin-right: 16px; }
+    .nest-controls input { width: 70px; }
+    .layout svg { width: 100%; height: auto; border: 1px solid #ddd; background: white; }
+    .nest-checks td, .nest-checks th { padding: 2px 12px 2px 0; }
+    .nest-checks .pass { color: green; }
+    .nest-checks .fail { color: #c00; font-weight: bold; }
+  </style>
+</head>
+
+<body>
+
+  <div>
+    <div class="container">
+      <div class="row">
+        <a class="col-sm-12" style="font-size:12px; font-weight: normal" href="test.html">back to test menu</a>
+        <h1 class="col-sm-12">
+          Nesting for printing
+        </h1>
+      </div>
+      <p>
+        Arranges the pieces on a roll of paper of the given width, using as little of its length as possible (sparrow, running
+        in the browser in a Web Worker). Each piece in the layout is placed once and may be rotated to any angle.
+        Nesting normally refuses to start if any piece can't be included, e.g. because its cutting line fails the outline
+        check (see the <a href="test_outlines.html">outlines test</a>); at the time of writing "back top middle" does. So that
+        the rest can still be tested, this page sets <code>allowMissingPieces</code> and lays out the other pieces.
+      </p>
+
+      <h2>L037 Peignoir</h2>
+      <div id="l037-graph" class="graph"></div>
+
+      <form class="nest-controls" onsubmit="return false">
+        <label>Roll width (mm) <input id="width" type="number" value="914" min="100"></label>
+        <label>Gap between pieces (mm) <input id="separation" type="number" value="3" min="0" step="0.5"></label>
+        <label>Curve precision (mm) <input id="tolerance" type="number" value="0.5" min="0.01" step="0.1"></label>
+        <label>Time limit (s) <input id="seconds" type="number" value="30" min="1" max="600"></label>
+        <button id="start" class="btn btn-primary">Start</button>
+        <button id="stop" class="btn btn-default" disabled>Stop</button>
+        <a id="download" class="btn btn-default" style="display:none"><i class="fa-solid fa-download"></i> Download layout</a>
+      </form>
+      <p id="status"></p>
+      <div id="checks"></div>
+      <div id="layout" class="layout"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { drawPattern, Nesting } from '../dist/patterneditor.js';
+
+    const l037 = await fetch( "test_outlines_L037.json" ).then( r => r.json() );
+    //Life size, as for the download page, so that the pieces are drawn with print stroke widths.
+    l037.options = { targetPiece: "all", lifeSize: true, downloadOption: true, skipDrawing: true, drawingTableSplit: 1.0, allowPanAndZoom: false, maxHeight: 280 };
+    const pattern = drawPattern( l037, "l037-graph", { interactionPrefix: "test" } );
+
+    const $ = id => document.getElementById( id );
+    let nesting;
+
+    const showLayout = function() {
+        const svg = nesting.layoutSVG();
+        $( "layout" ).replaceChildren( svg );
+        const a = $( "download" );
+        a.href = "data:image/svg+xml;charset=utf-8," + encodeURIComponent( nesting.layoutSVGString() );
+        a.download = pattern.patternNumberAndName + " print layout " + nesting.options.width + "mm " + pattern.getDate() + ".svg";
+        a.style.display = "";
+    };
+
+    const status = function( text ) {
+        const skipped = nesting.skipped.map( s => s.piece.name + " (" + s.reason + ")" ).join( ", " );
+        $( "status" ).textContent = text + ( skipped ? " Left out: " + skipped + "." : "" );
+    };
+
+    const progress = function() {
+        status( "Nesting " + nesting.pieces.length + " pieces... length " + Math.round( nesting.length() ) + "mm, "
+              + Math.round( 100 * nesting.density() ) + "% of the paper used, after " + ( nesting.elapsedMs / 1000 ).toFixed( 1 ) + "s." );
+        showLayout();
+    };
+
+    const finished = function() {
+        $( "start" ).disabled = false;
+        $( "stop" ).disabled = true;
+        if ( ! nesting.best ) {
+            status( "Stopped before a layout was found." );
+            return;
+        }
+        status( "Done: " + nesting.pieces.length + " pieces in " + Math.round( nesting.length() ) + "mm of a " + nesting.options.width + "mm roll ("
+              + Math.round( 100 * nesting.density() ) + "% used)." );
+        showLayout();
+        showChecks();
+    };
+
+    $( "start" ).onclick = function() {
+        nesting = new Nesting( pattern, {
+            width: Number( $( "width" ).value ),
+            separation: Number( $( "separation" ).value ),
+            tolerance: Number( $( "tolerance" ).value ),
+            seconds: Number( $( "seconds" ).value ),
+            rulers: true,
+            allowMissingPieces: true //testing only
+        } );
+        $( "start" ).disabled = true;
+        $( "stop" ).disabled = false;
+        $( "download" ).style.display = "none";
+        $( "layout" ).replaceChildren();
+        $( "checks" ).replaceChildren();
+        status( "Starting..." );
+        nesting.start( progress, finished, function( message ) {
+            status( "Failed: " + message );
+            $( "start" ).disabled = false;
+            $( "stop" ).disabled = true;
+        } );
+    };
+
+    $( "stop" ).onclick = function() {
+        nesting.stop();
+        finished();
+    };
+
+    //Independent checks of the result, using the polygons that were sent to the solver (in mm).
+    const showChecks = function() {
+        const items = nesting.instance.items;
+        const placed = nesting.best.layout.placed_items;
+        //Positions are within the strip given to the solver, which excludes the space for the rulers.
+        const width = nesting.instance.strip_height, length = nesting.best.strip_width;
+        const tolerance = 0.01; //mm, to allow for float rounding
+
+        const transformed = placed.map( p => {
+            const t = p.transformation, r = t.rotation * Math.PI / 180, c = Math.cos( r ), s = Math.sin( r );
+            return items[ p.item_id ].shape.data.map( ( [ x, y ] ) => [ c * x - s * y + t.translation[0], s * x + c * y + t.translation[1] ] );
+        } );
+
+        const pointSegmentDistance = function( p, a, b ) {
+            const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
+            const t = l === 0 ? 0 : Math.max( 0, Math.min( 1, ( ( p[0] - a[0] ) * dx + ( p[1] - a[1] ) * dy ) / l ) );
+            return Math.hypot( p[0] - a[0] - t * dx, p[1] - a[1] - t * dy );
+        };
+        const inside = function( p, ring ) {
+            let result = false;
+            for ( let i = 0, j = ring.length - 1; i < ring.length; j = i++ )
+                if ( ( ring[i][1] > p[1] ) !== ( ring[j][1] > p[1] ) && p[0] < ( ring[j][0] - ring[i][0] ) * ( p[1] - ring[i][1] ) / ( ring[j][1] - ring[i][1] ) + ring[i][0] )
+                    result = ! result;
+            return result;
+        };
+        //Smallest distance between the outlines of two pieces (0 if they overlap).
+        const gap = function( a, b ) {
+            if ( inside( a[0], b ) || inside( b[0], a ) )
+                return 0;
+            let min = Infinity;
+            for ( const [ p, q ] of [ [ a, b ], [ b, a ] ] )
+                for ( const pt of p )
+                    for ( let i = 0; i < q.length; i++ )
+                        min = Math.min( min, pointSegmentDistance( pt, q[i], q[ ( i + 1 ) % q.length ] ) );
+            return min;
+        };
+
+        let smallestGap = Infinity;
+        for ( let i = 0; i < transformed.length; i++ )
+            for ( let j = i + 1; j < transformed.length; j++ )
+                smallestGap = Math.min( smallestGap, gap( transformed[i], transformed[j] ) );
+
+        const all = transformed.flat();
+        const minX = Math.min( ...all.map( p => p[0] ) ), maxX = Math.max( ...all.map( p => p[0] ) );
+        const minY = Math.min( ...all.map( p => p[1] ) ), maxY = Math.max( ...all.map( p => p[1] ) );
+
+        const table = d3.select( "#checks" ).append( "table" ).attr( "class", "nest-checks" );
+        const addCheck = function( description, ok ) {
+            const row = table.append( "tr" );
+            row.append( "td" ).text( description );
+            row.append( "td" ).attr( "class", ok ? "pass" : "fail" ).text( ok ? "PASS" : "FAIL" );
+        };
+        addCheck( "Every piece placed once: " + placed.length + " of " + items.length,
+                  placed.length === items.length && new Set( placed.map( p => p.item_id ) ).size === items.length );
+        addCheck( "Within the roll: y " + minY.toFixed( 2 ) + " to " + maxY.toFixed( 2 ) + "mm of " + width + "mm, x " + minX.toFixed( 2 ) + " to " + maxX.toFixed( 2 ) + "mm of " + length.toFixed( 2 ) + "mm",
+                  minY >= -tolerance && maxY <= width + tolerance && minX >= -tolerance && maxX <= length + tolerance );
+        addCheck( "Smallest gap between pieces: " + smallestGap.toFixed( 2 ) + "mm (at least " + nesting.options.separation + "mm)",
+                  smallestGap >= nesting.options.separation - tolerance );
+        addCheck( "No mirrored pieces", placed.every( p => ! p.transformation.reflected ) );
+
+        //Without allowMissingPieces, nesting must refuse to start if any piece can't be included.
+        const strict = new Nesting( pattern, { width: nesting.options.width } );
+        let refusal;
+        strict.start( null, null, function( message ) { refusal = message; } );
+        strict.stop();
+        addCheck( strict.skipped.length 
+                  ? "Refuses to start with " + strict.skipped.length + " piece(s) that can't be included: " + ( refusal ?? "it started" )
+                  : "Nothing to refuse: all pieces can be included",
+                  strict.skipped.length ? ( refusal !== undefined && ! strict.worker ) : true );
+    };
+  </script>
+</body>
+
+</html>

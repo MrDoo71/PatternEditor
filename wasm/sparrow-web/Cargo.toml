@@ -1,0 +1,28 @@
+[package]
+name = "sparrow-web"
+version = "0.1.0"
+edition = "2024"
+description = "Browser (WebAssembly) wrapper for the sparrow nesting heuristic, used by PatternEditor"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pinned so that builds are reproducible. See README.md before changing.
+sparrow = { git = "https://github.com/JeroenGar/sparrow.git", rev = "1fe3e3146110c34d77510636defb737c7ce893c6" }
+jagua-rs = { version = "=1.1.0", features = ["spp"] }
+rand = "0.10"
+serde_json = "1.0"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

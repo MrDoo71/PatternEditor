@@ -240,6 +240,61 @@ class Pattern {
     }
 
 
+    //The pieces to be cut out. As for thumbnails, only those that are in the layout, unless none are.
+    layoutPieces()
+    {
+        const result = [];
+        for( const drawing of this.drawings )
+        {
+            let pieces = drawing.pieces.filter( p => p.data.inLayout );
+            if ( pieces.length === 0 )
+                pieces = drawing.pieces;
+
+            for( const p of pieces )
+                if ( ! p.ignore )
+                    result.push( p );
+        }
+        return result;
+    }
+
+
+    //An SVG containing only the cutting outline of each piece, positioned using the piece mx/my,
+    //with no labels, notches, rulers etc.  Intended as the input for nesting.
+    outlinesSVG()
+    {
+        const bounds = new Bounds();
+        let paths = "";
+
+        for( const p of this.layoutPieces() )
+        {
+            const d = p.cuttingOutlinePath();
+            if ( ! d )
+                continue;
+
+            p.adjustBounds( bounds, true );
+            paths += "<g id=\"" + p.sanitiseForHTML( p.name ) + "\" transform=\"translate(" + Number( p.data.mx ) + "," + Number( p.data.my ) + ")\">"
+                   + "<path d=\"" + d + "\" fill=\"none\" stroke=\"black\" stroke-width=\"" + this.getPatternEquivalentOfMM(0.5) + "\"/>"
+                   + "</g>\r\n";
+        }
+
+        if ( bounds.minX === undefined )
+            return;
+
+        const margin = this.getPatternEquivalentOfMM(5);
+        const round = function(n) { return Math.round( n * 1000 ) / 1000; };
+        const width = round( bounds.maxX - bounds.minX + 2 * margin );
+        const height = round( bounds.maxY - bounds.minY + 2 * margin );
+        const svgUnits = this.units === "inch" ? "in" : this.units;
+
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+             + "<svg xmlns=\"http://www.w3.org/2000/svg\""
+             + " viewBox=\"" + round( bounds.minX - margin ) + " " + round( bounds.minY - margin ) + " " + width + " " + height + "\""
+             + " width=\"" + width + svgUnits + "\" height=\"" + height + svgUnits + "\">\r\n"
+             + paths
+             + "</svg>\r\n";
+    }
+
+
     getDate() {
         const t = new Date();
         const date = ('0' + t.getDate()).slice(-2);

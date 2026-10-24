@@ -3762,6 +3762,61 @@ class Pattern {
     }
 
 
+    //The pieces to be cut out. As for thumbnails, only those that are in the layout, unless none are.
+    layoutPieces()
+    {
+        const result = [];
+        for( const drawing of this.drawings )
+        {
+            let pieces = drawing.pieces.filter( p => p.data.inLayout );
+            if ( pieces.length === 0 )
+                pieces = drawing.pieces;
+
+            for( const p of pieces )
+                if ( ! p.ignore )
+                    result.push( p );
+        }
+        return result;
+    }
+
+
+    //An SVG containing only the cutting outline of each piece, positioned using the piece mx/my,
+    //with no labels, notches, rulers etc.  Intended as the input for nesting.
+    outlinesSVG()
+    {
+        const bounds = new Bounds();
+        let paths = "";
+
+        for( const p of this.layoutPieces() )
+        {
+            const d = p.cuttingOutlinePath();
+            if ( ! d )
+                continue;
+
+            p.adjustBounds( bounds, true );
+            paths += "<g id=\"" + p.sanitiseForHTML( p.name ) + "\" transform=\"translate(" + Number( p.data.mx ) + "," + Number( p.data.my ) + ")\">"
+                   + "<path d=\"" + d + "\" fill=\"none\" stroke=\"black\" stroke-width=\"" + this.getPatternEquivalentOfMM(0.5) + "\"/>"
+                   + "</g>\r\n";
+        }
+
+        if ( bounds.minX === undefined )
+            return;
+
+        const margin = this.getPatternEquivalentOfMM(5);
+        const round = function(n) { return Math.round( n * 1000 ) / 1000; };
+        const width = round( bounds.maxX - bounds.minX + 2 * margin );
+        const height = round( bounds.maxY - bounds.minY + 2 * margin );
+        const svgUnits = this.units === "inch" ? "in" : this.units;
+
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+             + "<svg xmlns=\"http://www.w3.org/2000/svg\""
+             + " viewBox=\"" + round( bounds.minX - margin ) + " " + round( bounds.minY - margin ) + " " + width + " " + height + "\""
+             + " width=\"" + width + svgUnits + "\" height=\"" + height + svgUnits + "\">\r\n"
+             + paths
+             + "</svg>\r\n";
+    }
+
+
     getDate() {
         const t = new Date();
         const date = ('0' + t.getDate()).slice(-2);
@@ -5159,7 +5214,8 @@ class Piece {
     }
 
 
-    svgPath( withSeamAllowance )
+    //If closed, then the path doesn't circle back over the first node, and ends with Z
+    svgPath( withSeamAllowance, closed )
     {
         if ( this.ignore )
             return;
@@ -5173,7 +5229,9 @@ class Piece {
         let path;
         let pn = this.detailNodes[ this.detailNodes.length -1 ];
 
-        for (let a = 0; a < this.detailNodes.length+1; a++) {  //+1 because we circle right around to the start
+        const nodesToVisit = closed ? this.detailNodes.length : this.detailNodes.length+1; //+1 because we circle right around to the start
+
+        for (let a = 0; a < nodesToVisit; a++) {
 
             const n = this.detailNodes[ ( a == this.detailNodes.length ) ? 0 : a ]; //circle back to the first object at the end. 
          
@@ -5210,11 +5268,128 @@ class Piece {
             pn = n;
         };
 
-        //TODO actually close the SVG path? 
+        if ( closed && path )
+            path += "Z";
 
         //console.log( "Path: " + path );
 
-        return path;        
+        return path;
+    }
+
+
+    //The closed line that this piece is cut along: the seam allowance if there is one, otherwise the seam line.
+    cuttingOutlinePath()
+    {
+        if ( this.ignore )
+            return;
+
+        if ( ! this.calculated )
+            this.calculate();
+
+        return this.svgPath( this.data.seamAllowance ? true : false, true );
+    }
+
+
+    //The cutting line as a polygon, i.e. an array of [x,y] in pattern units, with curves replaced by
+    //straight lines no more than tolerance (in pattern units) away.
+    cuttingPolygon( tolerance )
+    {
+        if ( this.ignore )
+            return;
+
+        return OutlineCheck.flatten( this.cuttingOutlinePath(), tolerance );
+    }
+
+
+    //Check that the cutting line doesn't cross or double back on itself, which would make it unusable for nesting.
+    //Returns { vertices, problems: [ { message, at } ] }, cached for as long as the cutting line is unchanged.
+    checkCuttingOutline()
+    {
+        if ( this.ignore )
+            return { problems: [] };
+
+        const d = this.cuttingOutlinePath();
+
+        if ( ( ! this.outlineCheck ) || ( this.outlineCheck.d !== d ) )
+        {
+            const pattern = this.drawing.pattern;
+            try {
+                this.outlineCheck = OutlineCheck.check( d, pattern.getPatternEquivalentOfMM(0.01), pattern.getPatternEquivalentOfMM(10) );
+            } catch ( e ) {
+                console.log( "Failed to check cutting outline of " + this.name, e );
+                this.outlineCheck = { problems: [] };
+            }
+            this.outlineCheck.d = d;
+        }
+
+        return this.outlineCheck;
+    }
+
+
+    //Highlight the piece and circle each problem with its cutting line. These are for display only and are
+    //removed from downloads.
+    drawOutlineWarnings( g )
+    {
+        const check = this.checkCuttingOutline();
+
+        if ( check.problems.length === 0 )
+            return;
+
+        const pattern = this.drawing.pattern;
+        const px = this.getStrokeWidth( false, false ); //1px on screen, or 0.4mm if life size
+        const radius = Math.max( pattern.getPatternEquivalentOfMM(15), 12 * px );
+        const fontSize = Math.max( pattern.getPatternEquivalentOfMM(6), 12 * px );
+
+        const warnings = g.append("g")
+                          .attr("class", "outline-warning");
+
+        warnings.append("path")
+                .attr("d", check.d )
+                .attr("fill", "rgba(255,0,0,0.12)" )
+                .attr("stroke", "#d00000" )
+                .attr("stroke-width", 2 * px )
+                .attr("stroke-dasharray", ( 6 * px ) + "," + ( 3 * px ) )
+                .append("title")
+                .text( this.name + ": " + check.problems.map( p => p.message ).join(", ") );
+
+        for ( const p of check.problems )
+        {
+            if ( ! p.at )
+                continue;
+
+            warnings.append("circle")
+                    .attr("cx", p.at.x )
+                    .attr("cy", p.at.y )
+                    .attr("r", radius )
+                    .attr("fill", "none" )
+                    .attr("stroke", "#d00000" )
+                    .attr("stroke-width", 2 * px );
+
+            warnings.append("text")
+                    .attr("x", p.at.x + radius * 1.1 )
+                    .attr("y", p.at.y )
+                    .attr("dominant-baseline", "middle" )
+                    .attr("font-size", fontSize )
+                    .attr("fill", "#d00000" )
+                    .attr("stroke", "white" ) //halo, for legibility over other lines
+                    .attr("stroke-width", fontSize / 5 )
+                    .attr("paint-order", "stroke" )
+                    .text( p.message );
+        }
+
+        //Problems without a location (e.g. the path not being closed) are shown by the piece name.
+        const unlocated = check.problems.filter( p => ! p.at );
+        if ( unlocated.length )
+        {
+            const bounds = new Bounds();
+            this.adjustBounds( bounds, false );
+            warnings.append("text")
+                    .attr("x", bounds.minX )
+                    .attr("y", bounds.minY - fontSize )
+                    .attr("font-size", fontSize )
+                    .attr("fill", "#d00000" )
+                    .text( unlocated.map( p => p.message ).join(", ") );
+        }
     }
 
 
@@ -5342,6 +5517,9 @@ class Piece {
             this.drawMarkings( g, editorOptions ); //label, grainline
             this.drawLabelsAlongSeamLine( g, useExportStyles );
         }
+
+        if ( ! editorOptions.thumbnail )
+            this.drawOutlineWarnings( g ); //last, so it is on top
     }
 }
 //(c) Copyright 2019 Jason Dore
@@ -6421,11 +6599,12 @@ function drawPattern( dataAndConfig, ptarget, graphOptions )
     {
         const svg = targetdiv.select("svg.pattern-drawing").node();
         controls.append("span")
+            .attr("class", "dimensions")
             .text( " " + svg.getAttribute("width") + " x " + svg.getAttribute("height") );
     }        
 
     if ( ! options.interactive )
-        return;
+        return pattern;
 
     let errorFound = false;
     let firstDrawingObject;
@@ -6471,6 +6650,8 @@ function drawPattern( dataAndConfig, ptarget, graphOptions )
             focusDrawingObject(firstDrawingObject, true, options);
         }
     }
+
+    return pattern;
 }
 
 
@@ -6696,13 +6877,26 @@ function doControls( graphdiv, editorOptions, pattern )
         
         const downloadFunction = function() {
             const serializer = new XMLSerializer();
-            const xmlString = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + serializer.serializeToString( graphdiv.select("svg.pattern-drawing").node() );
+            const svg = graphdiv.select("svg.pattern-drawing").node().cloneNode( true );
+            svg.querySelectorAll("g.outline-warning").forEach( w => w.remove() ); //on-screen only
+            for ( const a of [ "width", "height" ] ) //always download at full size, even if showing fit to page
+            {
+                if ( svg.hasAttribute( "data-orig-" + a ) )
+                    svg.setAttribute( a, svg.getAttribute( "data-orig-" + a ) );
+                svg.removeAttribute( "data-orig-" + a );
+            }
+            const xmlString = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + serializer.serializeToString( svg );
             const imgData = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xmlString);
             
+            const isPrintLayout = svg.classList.contains("nested");
+
             d3.select(this)
                 .attr( "href-lang", "image/svg+xml; charset=utf-8" )
                 .attr( "href", imgData )
-                .attr( "download", pattern.patternNumberAndName +  ( editorOptions.targetPiece.name ? " - " + editorOptions.targetPiece.name : "" ) + " " + pattern.getDate() + ".svg" );
+                .attr( "download", pattern.patternNumberAndName 
+                                   + ( editorOptions.targetPiece.name ? " - " + editorOptions.targetPiece.name : "" ) 
+                                   + ( isPrintLayout ? " print layout " + svg.getAttribute("width") : "" ) //the roll width
+                                   + " " + pattern.getDate() + ".svg" );
         };
 
         //downloadLink
@@ -6711,7 +6905,33 @@ function doControls( graphdiv, editorOptions, pattern )
                 .html( '<i class="fa-solid fa-download"></i> Download' )
                 .attr("title","Download")
                 .on("click", downloadFunction );
-    }    
+
+        if ( editorOptions.targetPiece === "all" )
+        {
+            const downloadOutlinesFunction = function() {
+                const xmlString = pattern.outlinesSVG();
+                if ( ! xmlString )
+                    return;
+
+                const imgData = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xmlString);
+
+                d3.select(this)
+                    .attr( "href-lang", "image/svg+xml; charset=utf-8" )
+                    .attr( "href", imgData )
+                    .attr( "download", pattern.patternNumberAndName + " outlines " + pattern.getDate() + ".svg" );
+            };
+
+            //downloadOutlinesLink
+            controls.append("a")
+                    .attr("class", "btn btn-default download-outlines")
+                    .html( '<i class="fa-solid fa-download"></i> Outlines' )
+                    .attr("title","Download just the cutting outlines, e.g. for nesting")
+                    .on("click", downloadOutlinesFunction );
+
+            if ( typeof Worker === "function" )
+                doPrintLayoutControls( graphdiv, controls, editorOptions, pattern );
+        }
+    }
 
     if ( editorOptions.interactive )
     {
@@ -6831,6 +7051,158 @@ function doControls( graphdiv, editorOptions, pattern )
     } //wallpapers button    
 
     return controls;
+}
+
+
+//An optional mode for the download view, in which the pieces are nested (arranged) to use as little of a roll 
+//of paper as possible. The nested layout replaces the pattern drawing, so the size and download buttons apply to it. 
+//editorOptions.printWidth: the default printable roll width in mm.
+//editorOptions.updatePrintWidth: if set, the action to callback (with printWidth) when the user changes the width.
+function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
+{
+    let nesting;
+    let patternSvg; //the pattern drawing, while the layout is shown in its place
+
+    const modeGrp = controls.append("div").attr("class","btn-group print-layout-mode").attr("style","margin-right:16px");
+    const patternButton = modeGrp.append("a")
+                                 .attr("class", "btn btn-primary")
+                                 .attr("title", "The pieces as drawn")
+                                 .html( 'Pattern' );
+    const layoutButton = modeGrp.append("a")
+                                .attr("class", "btn btn-default")
+                                .attr("title", "Arrange the pieces to use as little paper as possible")
+                                .html( 'Print layout' );
+
+    const layoutControls = controls.append("span")
+                                   .attr("class", "print-layout-controls")
+                                   .style("display", "none")
+                                   .style("margin-right", "16px");
+    layoutControls.append("label")
+                  .attr("title", "The printable width of your roll of paper")
+                  .text( "Roll width (mm) " );
+    const widthInput = layoutControls.append("input")
+                                     .attr("type", "number")
+                                     .attr("min", "100")
+                                     .attr("step", "1")
+                                     .style("width", "6em")
+                                     .property("value", editorOptions.printWidth || 914 );
+    const startButton = layoutControls.append("a")
+                                      .attr("class", "btn btn-default")
+                                      .attr("title", "Arrange the pieces again")
+                                      .html( '<i class="fa-solid fa-rotate"></i>' );
+    const stopButton = layoutControls.append("a")
+                                     .attr("class", "btn btn-default")
+                                     .attr("title", "Stop, and keep the best layout so far")
+                                     .html( '<i class="fa-solid fa-stop"></i>' );
+    const status = layoutControls.append("span").attr("class", "print-layout-status");
+
+    const isFitToPage = function() {
+        return $("a.display-fittopage").hasClass("btn-primary");
+    };
+
+    //Put svg in place of the drawing currently shown, keeping the fit to page setting.
+    const showSvg = function( svg ) {
+        const current = graphdiv.select("svg.pattern-drawing").node();
+        if (( ! current ) || ( current === svg ))
+            return;
+        current.replaceWith( svg );
+        for ( const a of [ "width", "height" ] )
+        {
+            if ( ! svg.hasAttribute( "data-orig-" + a ) )
+                svg.setAttribute( "data-orig-" + a, svg.getAttribute( a ) );
+            svg.setAttribute( a, isFitToPage() ? "90%" : svg.getAttribute( "data-orig-" + a ) );
+        }
+        controls.select("span.dimensions").text( " " + svg.getAttribute("data-orig-width") + " x " + svg.getAttribute("data-orig-height") );
+    };
+
+    const showLayout = function() {
+        if ( ! nesting?.best )
+            return;
+        const current = graphdiv.select("svg.pattern-drawing").node();
+        if ( current && ! current.classList.contains("nested") )
+            patternSvg = current;
+        showSvg( nesting.layoutSVG() );
+    };
+
+    const setStatus = function( text, isError ) {
+        status.text( " " + text );
+        status.style( "color", isError ? "#d00000" : null );
+    };
+
+    const describe = function() {
+        return Math.round( nesting.length() ) + "mm of roll, " + Math.round( 100 * nesting.density() ) + "% used.";
+    };
+
+    const setRunning = function( running ) {
+        startButton.classed( "disabled", running );
+        stopButton.classed( "disabled", ! running );
+    };
+
+    const start = function() {
+        nesting?.stop();
+        nesting = new Nesting( pattern, { width: Number( widthInput.property("value") ), rulers: true } );
+        setRunning( true );
+        setStatus( "Arranging " + nesting.pieces.length + " pieces..." );
+        nesting.start(
+            function() { //progress
+                setStatus( "Arranging " + nesting.pieces.length + " pieces... " + describe() );
+                showLayout();
+            },
+            function() { //finished
+                setRunning( false );
+                setStatus( describe() );
+                showLayout();
+            },
+            function( message ) {
+                setRunning( false );
+                setStatus( "Can't create a print layout. " + message, true );
+            } );
+    };
+
+    const stop = function() {
+        if ( ! nesting?.running )
+            return;
+        nesting.stop();
+        setRunning( false );
+        setStatus( nesting.best ? describe() : "Stopped." );
+    };
+
+    patternButton.on("click", function() {
+        stop();
+        patternButton.attr("class", "btn btn-primary");
+        layoutButton.attr("class", "btn btn-default");
+        layoutControls.style("display", "none");
+        if ( patternSvg )
+            showSvg( patternSvg );
+    });
+
+    layoutButton.on("click", function() {
+        patternButton.attr("class", "btn btn-default");
+        layoutButton.attr("class", "btn btn-primary");
+        layoutControls.style("display", null);
+        if (( nesting?.best ) && ( nesting.options.width === Number( widthInput.property("value") ) ))
+            showLayout();
+        else
+            start();
+    });
+
+    startButton.on("click", start );
+    stopButton.on("click", stop );
+
+    widthInput.on("change", function() {
+        const width = Number( widthInput.property("value") );
+        if (( ! isFinite( width ) ) || ( width < 100 ))
+            return;
+
+        editorOptions.printWidth = width;
+        if ( editorOptions.updatePrintWidth && ( typeof goGraph === "function" ) )
+        {
+            const kvpSet = newkvpSet(true);
+            kvpSet.add( 'printWidth', width );
+            goGraph( editorOptions.interactionPrefix + ':' + editorOptions.updatePrintWidth, fakeEvent(), kvpSet );
+        }
+        start();
+    });
 }
 
 
@@ -7992,8 +8364,11 @@ function drawMeasurementsTable( pattern, transformGroup2 )
 }
 
 
-function drawRulers( pattern, patternWidth, patternHeight, transformGroup2 )
+function drawRulers( pattern, patternWidth, patternHeight, transformGroup2, origin )
 {
+    //origin is the top left of the area being measured, by default the pattern's visible bounds
+    const minX = origin ? origin.x : pattern.visibleBounds.minX;
+    const minY = origin ? origin.y : pattern.visibleBounds.minY;
     const rulers = transformGroup2.append("g");
     rulers.attr("id","rulers");
     const xAxis = rulers.append("g");
@@ -8006,27 +8381,27 @@ function drawRulers( pattern, patternWidth, patternHeight, transformGroup2 )
     const tickSize = pattern.getPatternEquivalentOfMM(10);
     const step = pattern.units === "mm" ? 5 : 1;
     xAxis.append("line")
-        .attr("x1", pattern.visibleBounds.minX )
-        .attr("y1", pattern.visibleBounds.minY - tickSize )
-        .attr("x2", pattern.visibleBounds.minX + patternWidth )
-        .attr("y2", pattern.visibleBounds.minY - tickSize )
+        .attr("x1", minX )
+        .attr("y1", minY - tickSize )
+        .attr("x2", minX + patternWidth )
+        .attr("y2", minY - tickSize )
         .attr("stroke", colour)
         .attr("stroke-width", strokeWidth );
     for( let i=0; i<patternWidth; i+=step )
     {
         xAxis.append("line")
-                .attr("x1", i + pattern.visibleBounds.minX )
-                .attr("y1", pattern.visibleBounds.minY - tickSize )
-                .attr("x2", i + pattern.visibleBounds.minX )
-                .attr("y2", pattern.visibleBounds.minY - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ))
+                .attr("x1", i + minX )
+                .attr("y1", minY - tickSize )
+                .attr("x2", i + minX )
+                .attr("y2", minY - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ))
                 .attr("stroke", colour)
                 .attr("stroke-width", strokeWidth );
         if ( i % (10*step) === 0 )
         {
             xAxis.append("text")
                         .attr("class","labl")
-                        .attr("x", i + pattern.visibleBounds.minX + 0.25 * tickSize )
-                        .attr("y", pattern.visibleBounds.minY )
+                        .attr("x", i + minX + 0.25 * tickSize )
+                        .attr("y", minY )
                         .attr("font-size", fontSize )
                         .attr("fill", colour)
                         .text( i + ( i == 10*step ? " " + pattern.units : "" ) );
@@ -8037,27 +8412,27 @@ function drawRulers( pattern, patternWidth, patternHeight, transformGroup2 )
     //add scale marks 
     //units:cm - 1 mark per cm, so patternWidth marks every 10th mark add a label "10cm"
     yAxis.append("line")
-        .attr("x1", pattern.visibleBounds.minX - tickSize )
-        .attr("y1", pattern.visibleBounds.minY )
-        .attr("x2", pattern.visibleBounds.minX - tickSize )
-        .attr("y2", pattern.visibleBounds.minY + patternHeight )
+        .attr("x1", minX - tickSize )
+        .attr("y1", minY )
+        .attr("x2", minX - tickSize )
+        .attr("y2", minY + patternHeight )
         .attr("stroke",colour)
         .attr("stroke-width", strokeWidth );
     for( let i=0; i<patternHeight; i+=step )
     {
         yAxis.append("line")
-                .attr("x1", pattern.visibleBounds.minX - tickSize )
-                .attr("y1", i + pattern.visibleBounds.minY )
-                .attr("x2", pattern.visibleBounds.minX - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ) )
-                .attr("y2", i + pattern.visibleBounds.minY )
+                .attr("x1", minX - tickSize )
+                .attr("y1", i + minY )
+                .attr("x2", minX - tickSize + tickSize * ( i % (10*step) == 0 ? 1 : i % (5*step) == 0 ? 0.75 : 0.5 ) )
+                .attr("y2", i + minY )
                 .attr("stroke",colour)
                 .attr("stroke-width", strokeWidth );
         if ( ( i % (10*step) === 0 ) && ( i !== 0 ) )
             {
                 xAxis.append("text")
                             .attr("class","labl")
-                            .attr("x", pattern.visibleBounds.minX - 0.25 * tickSize )
-                            .attr("y", i + pattern.visibleBounds.minY - 0.25 * tickSize )
+                            .attr("x", minX - 0.25 * tickSize )
+                            .attr("y", i + minY - 0.25 * tickSize )
                             .attr("font-size", fontSize )
                             .attr("fill", colour)
                             .text( i + ( i == 10*step ? " " + pattern.units : "" ) );
@@ -8711,7 +9086,7 @@ function fakeEvent(location, x, y)
 }
 
 
-export{ PatternDrawing, doDrawings, doTable, drawPattern  };
+export{ PatternDrawing, doDrawings, doTable, drawPattern, Nesting  };
 //(c) Copyright 2019 Jason Dore
 //
 //Inspired by the excellent Seamly2D/Valentina pattern drawing software.
@@ -9457,6 +9832,277 @@ class Expression {
 }
 
 
+
+//(c) Copyright 2026 Jason Dore
+//https://github.com/MrDoo71/PatternEditor
+
+//Nests (arranges) the pieces of a pattern onto a strip of a given width, e.g. a roll of paper, using as little
+//of its length as possible. Uses the sparrow nesting heuristic (lib/sparrow), running in a Web Worker.
+//
+//Currently for printing: each piece in the layout is placed once, as drawn, and may be rotated to any angle.
+//
+//Every piece must be included: if any piece can't be (e.g. its cutting line crosses itself, or it is too wide for
+//the roll) then start() refuses, listing them in its error. Only for testing, allowMissingPieces: true lays out the rest.
+//
+//The layout is exactly the width of the roll, so set this to the printable width. With rulers (for printing), a
+//strip along the top and left edges, within that width, is kept clear of pieces for them, so you can check that it
+//has printed at 100%.
+//
+//Usage:
+//  const nesting = new Nesting( pattern, { width: 914, separation: 3, tolerance: 0.5, seconds: 30, rulers: true } ); //lengths in mm
+//  nesting.start( onProgress, onFinished, onError );  //onProgress( nesting ) each time a shorter layout is found
+//  nesting.stop();  //optional, keeps the best layout found so far
+//  const svg = nesting.layoutSVG();  //the pieces as drawn, so the pattern must have been drawn first
+
+class Nesting {
+
+    constructor( pattern, options )
+    {
+        this.pattern = pattern;
+        this.options = Object.assign( { width: 914, separation: 3, tolerance: 0.5, seconds: 30, seed: 1, rulers: false, allowMissingPieces: false }, options ); //mm, s
+        this.margin = this.options.rulers ? 12 : 0; //mm kept clear for the rulers along the top and left edges
+        this.pieces = [];   //indexed by item id
+        this.skipped = [];  //pieces that can't be included: [ { piece, reason } ]
+        this.best = undefined; //the shortest layout found so far, a jagua-rs ExtSPSolution (in mm)
+
+        const unitsPerMM = pattern.getPatternEquivalentOfMM(1);
+        const items = [];
+
+        for( const p of pattern.layoutPieces() )
+        {
+            const check = p.checkCuttingOutline();
+            if ( check.problems.length )
+            {
+                this.skipped.push( { piece: p, reason: check.problems.map( q => q.message ).join(", ") } );
+                continue;
+            }
+
+            const polygon = p.cuttingPolygon( this.options.tolerance * unitsPerMM );
+            if (( ! polygon ) || ( polygon.length < 3 ))
+            {
+                this.skipped.push( { piece: p, reason: "No cutting line" } );
+                continue;
+            }
+
+            //The narrowest the piece can be, at any angle, plus the gap to each edge of the roll.
+            const needs = Nesting.minimumWidth( polygon ) / unitsPerMM + 2 * this.options.separation + this.margin;
+            if ( needs > this.options.width )
+            {
+                this.skipped.push( { piece: p, reason: "Needs a roll at least " + Math.ceil( needs ) + "mm wide" } );
+                continue;
+            }
+
+            items.push( {
+                id: this.pieces.length,
+                demand: 1,
+                orientation: { rotation: { mode: "continuous" } },
+                shape: { type: "simple_polygon", data: polygon.map( pt => [ pt[0] / unitsPerMM, pt[1] / unitsPerMM ] ) }
+            } );
+            this.pieces.push( p );
+        }
+
+        //The strip extends to the right (x) and its height (y) is the roll width, less the space for the rulers.
+        this.instance = {
+            name: pattern.patternNumberAndName || "pattern",
+            strip_height: this.options.width - this.margin,
+            min_item_separation: this.options.separation,
+            items: items
+        };
+    }
+
+
+    start( onProgress, onFinished, onError )
+    {
+        this.stop();
+
+        if (( this.skipped.length ) && ( ! this.options.allowMissingPieces ))
+        {
+            onError?.( "Every piece must be included, so first fix: " + this.skippedDescription() + "." );
+            return;
+        }
+
+        if ( this.instance.items.length === 0 )
+        {
+            onError?.( "There are no pieces to nest." );
+            return;
+        }
+
+        this.running = true;
+        this.worker = new Worker( new URL( "../lib/sparrow/nest.worker.js", import.meta.url ), { type: "module" } );
+
+        this.worker.onmessage = ( event ) => {
+            const message = event.data;
+            if ( message.type === "solution" )
+            {
+                if (( ! this.best ) || ( message.solution.strip_width <= this.best.strip_width ))
+                {
+                    this.best = message.solution;
+                    this.elapsedMs = message.elapsedMs;
+                    onProgress?.( this );
+                }
+            }
+            else if ( message.type === "finished" )
+            {
+                this.stop();
+                onFinished?.( this );
+            }
+            else if ( message.type === "error" )
+            {
+                this.stop();
+                onError?.( message.message );
+            }
+        };
+
+        this.worker.onerror = ( event ) => {
+            event.preventDefault();
+            this.stop();
+            onError?.( event.message || "The nesting worker failed to start." );
+        };
+
+        this.worker.postMessage( { instance: this.instance, seconds: this.options.seconds, seed: this.options.seed } );
+    }
+
+
+    stop()
+    {
+        if ( this.worker )
+            this.worker.terminate();
+        this.worker = undefined;
+        this.running = false;
+    }
+
+
+    //e.g. "back top middle (cutting line crosses itself), skirt back (needs a roll at least 613mm wide)"
+    skippedDescription()
+    {
+        return this.skipped.map( s => s.piece.name + " (" + s.reason.charAt(0).toLowerCase() + s.reason.slice(1) + ")" ).join(", ");
+    }
+
+
+    //Length of roll used, in mm, including the space for the ruler.
+    length()
+    {
+        return this.best ? this.margin + this.best.strip_width : undefined;
+    }
+
+
+    //Proportion of the used area covered by pieces, 0-1.
+    density()
+    {
+        return this.best?.density;
+    }
+
+
+    //An SVG element of the best layout, life size, using the pieces as currently drawn (labels, notches etc.)
+    //Portrait: the roll width across the page, and its length down the page.
+    layoutSVG()
+    {
+        if ( ! this.best )
+            return;
+
+        const pattern = this.pattern;
+        const unitsPerMM = pattern.getPatternEquivalentOfMM(1);
+        const svgUnits = pattern.units === "inch" ? "in" : pattern.units;
+        const round = function(n) { return Math.round( n * 1000 ) / 1000; };
+        const margin = this.margin * unitsPerMM;
+        const length = round( this.length() * unitsPerMM );
+        const width = round( this.options.width * unitsPerMM );
+        const ns = "http://www.w3.org/2000/svg";
+
+        //Portrait, as the roll feeds through the printer: exactly the width of the roll, so that it prints at 100%,
+        //and as long as needed.
+        const svg = document.createElementNS( ns, "svg" );
+        svg.setAttribute( "class", "pattern-drawing nested " + pattern.units );
+        svg.setAttribute( "viewBox", "0 0 " + width + " " + length );
+        svg.setAttribute( "width", width + svgUnits );
+        svg.setAttribute( "height", length + svgUnits );
+
+        //Where to cut the roll.
+        const end = document.createElementNS( ns, "path" );
+        end.setAttribute( "d", "M0," + length + " H" + width );
+        end.setAttribute( "fill", "none" );
+        end.setAttribute( "stroke", "#808080" );
+        end.setAttribute( "stroke-width", round( 1 * unitsPerMM ) );
+        end.setAttribute( "stroke-dasharray", round( 5 * unitsPerMM ) + "," + round( 5 * unitsPerMM ) );
+        svg.appendChild( end );
+
+        if ( this.options.rulers )
+            drawRulers( pattern, width - margin, length - margin, d3.select( svg ), { x: margin, y: margin } );
+
+        //The solver's strip runs left to right (x) with the roll width up (y). Turn it a quarter turn clockwise
+        //(a rotation, not a reflection, so pieces aren't mirrored) so that it runs down the page, below and to 
+        //the right of the rulers: (x,y) -> (width - y, margin + x).
+        const strip = document.createElementNS( ns, "g" );
+        strip.setAttribute( "class", "nested-pieces" );
+        strip.setAttribute( "transform", "translate(" + width + "," + round( margin ) + ") rotate(90)" );
+        svg.appendChild( strip );
+
+        for ( const placed of this.best.layout.placed_items )
+        {
+            const piece = this.pieces[ placed.item_id ];
+            const t = placed.transformation;
+            if (( ! piece?.svg ) || t.reflected )
+                continue; //not expected; we don't allow reflection
+
+            const g = piece.svg.node().cloneNode( true );
+            g.querySelectorAll( "g.outline-warning" ).forEach( w => w.remove() );
+            Nesting.renameIds( g, "nested-" );
+            g.setAttribute( "transform", "translate(" + round( t.translation[0] * unitsPerMM ) + "," + round( t.translation[1] * unitsPerMM ) + ") rotate(" + round( t.rotation ) + ")" );
+            strip.appendChild( g );
+        }
+
+        return svg;
+    }
+
+
+    //The smallest width of a polygon over all rotations (to within half a degree).
+    static minimumWidth( polygon )
+    {
+        let min = Infinity;
+        for ( let a = 0; a < 180; a += 0.5 )
+        {
+            const r = a * Math.PI / 180, s = Math.sin( r ), c = Math.cos( r );
+            let lo = Infinity, hi = -Infinity;
+            for ( const p of polygon )
+            {
+                const y = p[0] * s + p[1] * c;
+                lo = Math.min( lo, y );
+                hi = Math.max( hi, y );
+            }
+            min = Math.min( min, hi - lo );
+        }
+        return min;
+    }
+
+
+    //Prefix the ids in a cloned piece, and references to them (e.g. labels along a path), so they don't clash
+    //with the original piece if both are in the same page.
+    static renameIds( g, prefix )
+    {
+        const all = [ g, ...g.querySelectorAll( "*" ) ];
+        for ( const e of all )
+            if ( e.hasAttribute( "id" ) )
+                e.setAttribute( "id", prefix + e.getAttribute( "id" ) );
+
+        for ( const e of all )
+            for ( const ns of [ null, "http://www.w3.org/1999/xlink" ] ) //href and xlink:href
+            {
+                const v = e.getAttributeNS( ns, "href" );
+                if ( v && v.startsWith( "#" ) )
+                    e.setAttributeNS( ns, ns ? "xlink:href" : "href", "#" + prefix + v.substring( 1 ) );
+            }
+    }
+
+
+    //The layout as an SVG file.
+    layoutSVGString()
+    {
+        const svg = this.layoutSVG();
+        if ( ! svg )
+            return;
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + new XMLSerializer().serializeToString( svg );
+    }
+}
 
 //(c) Copyright 2019 Jason Dore
 //https://github.com/MrDoo71/PatternEditor
@@ -11523,4 +12169,182 @@ class GeoSpline {
                  outLength     :  n.outLength };
     }
 }
+//(c) Copyright 2026 Jason Dore
+//https://github.com/MrDoo71/PatternEditor
+
+//Checks that a cutting outline is a simple polygon, i.e. that once its curves are flattened into short
+//straight lines it doesn't touch, cross or double back on itself. Nesting tools (e.g. sparrow) reject such outlines.
+//The checks mirror those done by sparrow studio when it imports an SVG.
+
+class OutlineCheck {
+
+    //d - an SVG path using only absolute M, L, C and Z, as produced by Piece.svgPath()
+    //tolerance - max distance between a curve and the straight lines that replace it, in pattern units
+    //clusterDistance - problems closer than this (in pattern units) are reported once
+    //Returns { vertices: n, problems: [ { message, at: {x,y} } ] }
+    static check( d, tolerance, clusterDistance )
+    {
+        const problems = [];
+        const commands = OutlineCheck.parsePath( d );
+
+        if ( ( commands.length === 0 ) || ( commands[0].c !== "M" ) || ( commands.filter( c => c.c === "M" ).length !== 1 ) )
+            problems.push( { message: "Cutting line is not a single path" } );
+
+        if ( ( commands.length === 0 ) || ( commands[ commands.length-1 ].c !== "Z" ) )
+            problems.push( { message: "Cutting line is not closed" } );
+
+        const ring = OutlineCheck.flatten( commands, tolerance );
+
+        const n = ring.length;
+        const orient = OutlineCheck.orient;
+
+        for ( let i = 0; i < n; i++ )
+        {
+            const a = ring[ ( i + n - 1 ) % n ], b = ring[i], c = ring[ ( i + 1 ) % n ];
+            if (( orient( a, b, c ) === 0 ) && ( ( b[0] - a[0] ) * ( c[0] - b[0] ) + ( b[1] - a[1] ) * ( c[1] - b[1] ) < 0 ))
+                problems.push( { message: "Cutting line doubles back on itself", at: { x: b[0], y: b[1] } } );
+        }
+
+        for ( let i = 0; i < n; i++ )
+            for ( let j = i + 1; j < n; j++ )
+            {
+                if (( j === i + 1 ) || (( i === 0 ) && ( j === n - 1 )))
+                    continue; //adjacent edges share a point
+
+                if ( OutlineCheck.segmentsIntersect( ring[i], ring[ ( i + 1 ) % n ], ring[j], ring[ ( j + 1 ) % n ] ) )
+                    problems.push( { message: "Cutting line crosses itself", at: { x: ring[i][0], y: ring[i][1] } } );
+            }
+
+        return { vertices: n, problems: OutlineCheck.cluster( problems, clusterDistance ) };
+    }
+
+
+    //Replace the curves with straight lines, within tolerance. Returns an array of [x,y] with no repeated points
+    //and without the closing point. 
+    //path - an SVG path string (absolute M, L, C, Z), or the result of parsePath()
+    static flatten( path, tolerance )
+    {
+        const commands = typeof path === "string" ? OutlineCheck.parsePath( path ) : path;
+        let ring = [];
+        let current;
+        for ( const c of commands )
+        {
+            if (( c.c === "M" ) || ( c.c === "L" ))
+            {
+                current = [ c.v[0], c.v[1] ];
+                ring.push( current );
+            }
+            else if ( c.c === "C" )
+            {
+                OutlineCheck.flattenBezier( [ current, [ c.v[0], c.v[1] ], [ c.v[2], c.v[3] ], [ c.v[4], c.v[5] ] ], tolerance, ring );
+                current = [ c.v[4], c.v[5] ];
+            }
+        }
+
+        //Remove repeated points, including the closing point if it repeats the first. 
+        ring = ring.filter( ( p, i ) => ( i === 0 ) || ( p[0] !== ring[i-1][0] ) || ( p[1] !== ring[i-1][1] ) );
+        if (( ring.length > 1 ) && ( ring[0][0] === ring[ ring.length-1 ][0] ) && ( ring[0][1] === ring[ ring.length-1 ][1] ))
+            ring.pop();
+
+        return ring;
+    }
+
+
+    static parsePath( d )
+    {
+        const tokens = d ? d.match( /[MLCZ]|-?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/gi ) : [];
+        const commands = [];
+        let i = 0;
+        while ( i < tokens.length )
+        {
+            const c = tokens[i++];
+            const n = { M: 2, L: 2, C: 6, Z: 0 }[ c ];
+            if ( n === undefined )
+                throw new Error( "Unexpected path command " + c );
+            commands.push( { c: c, v: tokens.slice( i, i + n ).map( Number ) } );
+            i += n;
+        }
+        return commands;
+    }
+
+
+    //Recursive subdivision (de Casteljau) until each control point is within tolerance of the chord.
+    static flattenBezier( points, tolerance, ring, depth )
+    {
+        depth = depth ?? 0;
+        const first = points[0], last = points[ points.length-1 ];
+
+        if (   ( depth > 32 )
+            || ( points.slice( 1, -1 ).every( p => OutlineCheck.pointSegmentDistance( p, first, last ) <= tolerance ) ) )
+        {
+            ring.push( last );
+            return;
+        }
+
+        const left = [ first ], right = [ last ];
+        let row = points;
+        while ( row.length > 1 )
+        {
+            row = row.slice( 1 ).map( ( p, i ) => [ ( p[0] + row[i][0] ) / 2, ( p[1] + row[i][1] ) / 2 ] );
+            left.push( row[0] );
+            right.unshift( row[ row.length-1 ] );
+        }
+        OutlineCheck.flattenBezier( left, tolerance, ring, depth + 1 );
+        OutlineCheck.flattenBezier( right, tolerance, ring, depth + 1 );
+    }
+
+
+    static pointSegmentDistance( p, a, b )
+    {
+        const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
+        const t = l === 0 ? 0 : Math.max( 0, Math.min( 1, ( ( p[0] - a[0] ) * dx + ( p[1] - a[1] ) * dy ) / l ) );
+        return Math.hypot( p[0] - a[0] - t * dx, p[1] - a[1] - t * dy );
+    }
+
+
+    static orient( a, b, c )
+    {
+        return ( b[0] - a[0] ) * ( c[1] - a[1] ) - ( b[1] - a[1] ) * ( c[0] - a[0] );
+    }
+
+
+    static onSegment( a, b, p )
+    {
+        return ( OutlineCheck.orient( a, b, p ) === 0 )
+            && ( p[0] >= Math.min( a[0], b[0] ) ) && ( p[0] <= Math.max( a[0], b[0] ) )
+            && ( p[1] >= Math.min( a[1], b[1] ) ) && ( p[1] <= Math.max( a[1], b[1] ) );
+    }
+
+
+    //True if the segments touch or cross.
+    static segmentsIntersect( a, b, c, d )
+    {
+        if (   ( Math.max( a[0], b[0] ) < Math.min( c[0], d[0] ) ) || ( Math.max( c[0], d[0] ) < Math.min( a[0], b[0] ) )
+            || ( Math.max( a[1], b[1] ) < Math.min( c[1], d[1] ) ) || ( Math.max( c[1], d[1] ) < Math.min( a[1], b[1] ) ) )
+            return false;
+
+        const orient = OutlineCheck.orient;
+        const onSegment = OutlineCheck.onSegment;
+        const x = orient( a, b, c ), y = orient( a, b, d ), z = orient( c, d, a ), w = orient( c, d, b );
+
+        return (    ( Math.sign( x ) !== Math.sign( y ) ) && ( x !== 0 ) && ( y !== 0 )
+                 && ( Math.sign( z ) !== Math.sign( w ) ) && ( z !== 0 ) && ( w !== 0 ) )
+            || onSegment( a, b, c ) || onSegment( a, b, d ) || onSegment( c, d, a ) || onSegment( c, d, b );
+    }
+
+
+    //A single fault typically produces several problems close together; report each area once.
+    static cluster( problems, clusterDistance )
+    {
+        const clustered = [];
+        for ( const p of problems )
+        {
+            const near = p.at && clustered.find( q => q.at && ( q.message === p.message ) && ( Math.hypot( q.at.x - p.at.x, q.at.y - p.at.y ) < clusterDistance ) );
+            if ( ! near )
+                clustered.push( p );
+        }
+        return clustered;
+    }
+}
+
 //# sourceMappingURL=patterneditor.js.map
