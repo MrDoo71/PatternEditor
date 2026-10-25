@@ -5527,9 +5527,6 @@
                                 },
                                 "angle2": {
                                     "expression": {
-                                        "operation": "+",
-                                        "parameter": [
-                                            {
                                                 "operation": "()",
                                                 "parameter": [
                                                     {
@@ -5561,12 +5558,7 @@
                                                         ]
                                                     }
                                                 ]
-                                            },
-                                            {
-                                                "integerValue": 180
                                             }
-                                        ]
-                                    }
                                 },
                                 "length2": {
                                     "constant": 20
@@ -9864,6 +9856,8 @@
                     {
                         "name": "Bishop sleeve",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10010,6 +10004,8 @@
                     {
                         "name": "Bishop sleeve cuff",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10087,6 +10083,8 @@
                     {
                         "name": "L037 Peignoir - bodice front waist panel",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10396,6 +10394,8 @@
                     {
                         "name": "L037 Peignoir - back waist",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10505,6 +10505,10 @@
                     {
                         "name": "L037 Peignoir - back top middle",
                         "inLayout": true,
+                        "foldEdge": [
+                            "ROBE_B",
+                            "BE"
+                        ],
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10601,6 +10605,8 @@
                     {
                         "name": "L037 Peignoir - back side top",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10695,6 +10701,8 @@
                     {
                         "name": "L037 Peignoir - skirt back",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10808,6 +10816,8 @@
                     {
                         "name": "L037 Peignoir - skirt front",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,
@@ -10925,6 +10935,8 @@
                     {
                         "name": "L037 Peignoir - bodice gathered front top ",
                         "inLayout": true,
+                        "orientation": "LEFT",
+                        "includeMirror": true,
                         "hideMainPath": false,
                         "seamAllowance": true,
                         "seamAllowanceBuiltIn": false,

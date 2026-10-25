@@ -51,8 +51,8 @@
 
       <h2>L037 Peignoir</h2>
       <p>
-        At the time of writing, "back top middle" is expected to fail: one of its seam allowance curves has a control point beyond its end point,
-        so the outline overshoots by ~1.9mm and doubles back on itself. It should be drawn with a warning in the pattern above.
+        All should pass. ("Back top middle" used to fail: one of its curves had both control points on the same side of a point,
+        so the outline overshot by ~1.9mm and doubled back on itself, and the piece was drawn with a warning.)
       </p>
       <div id="l037-graph" class="graph"></div>
       <div id="l037-results"></div>

@@ -5076,7 +5076,7 @@ class Piece {
                 text=text.replace( "%pName%", this.name );
 
             if ( text.includes( "%pOrientation%" ) )
-                text=text.replace( "%pOrientation%", panel.orientation );
+                text=text.replace( "%pOrientation%", this.labelOrientation( panel ) );
 
             if ( text.includes( "%pQuantity%" ) )
                 text=text.replace( "%pQuantity%", panel.quantity );
@@ -5085,7 +5085,7 @@ class Piece {
                 text=text.replace( "%pAnnotation%", panel.annotation );
 
             if ( text.includes( "%wOnFold%" ) )
-                text=text.replace( "%wOnFold%", panel.onFold ? "on fold" : "" );
+                text=text.replace( "%wOnFold%", ( this.data.foldEdge || panel.onFold ) ? "on fold" : "" );
 
             if ( text.includes( "%pFoldPosition%" ) )
                 text=text.replace( "%pFoldPosition%", panel.foldPosition );
@@ -5326,13 +5326,204 @@ class Piece {
     }
 
 
+    //The orientation shown on labels (%pOrientation%): the piece's own LEFT/RIGHT, or (for files from older versions
+    //and Seamly2D) the label data's - unless the piece is on the fold, so neither left nor right.
+    //orientationOverride is set while drawing the mirrored copy.
+    labelOrientation( panel )
+    {
+        if ( this.orientationOverride !== undefined )
+            return this.orientationOverride;
+        if ( this.data.orientation !== undefined )
+            return this.data.orientation;
+        return this.data.foldEdge ? "" : ( panel?.orientation ?? "" );
+    }
+
+
+    //The opposite of LEFT/RIGHT.
+    static oppositeOrientation( orientation )
+    {
+        return orientation === "LEFT" ? "RIGHT" : orientation === "RIGHT" ? "LEFT" : orientation;
+    }
+
+
+    //Everything that would stop this piece being laid out: problems with its cutting line, and with the layout
+    //settings (orientation, includeMirror, foldEdge). [ { message, at } ]
+    layoutProblems()
+    {
+        if ( this.ignore )
+            return [];
+
+        return this.checkCuttingOutline().problems.concat( this.checkLayoutSettings() );
+    }
+
+
+    //Check the piece's layout settings:
+    //  orientation: "LEFT", "RIGHT" or absent
+    //  includeMirror: true if the material layout also needs the mirror image (e.g. the RIGHT for a LEFT)
+    //  foldEdge: [ nodeName, nodeName ] two consecutive points of the piece, the straight edge it is cut on the fold of
+    checkLayoutSettings()
+    {
+        const problems = [];
+        const data = this.data;
+
+        if (( data.orientation !== undefined ) && ( data.orientation !== "" ) && ( data.orientation !== "LEFT" ) && ( data.orientation !== "RIGHT" ))
+            problems.push( { message: "Orientation must be LEFT or RIGHT, not " + data.orientation } );
+
+        if ( data.includeMirror && ( data.orientation !== "LEFT" ) && ( data.orientation !== "RIGHT" ) )
+            problems.push( { message: "A piece with a mirrored copy must be LEFT or RIGHT" } );
+
+        if ( data.foldEdge === undefined )
+            return problems;
+
+        if ( data.includeMirror )
+            problems.push( { message: "A piece on the fold can't also have a mirrored copy" } );
+
+        const fold = this.foldLine();
+        if ( fold.problem )
+        {
+            problems.push( { message: fold.problem, at: fold.at } );
+            return problems;
+        }
+
+        //The seam allowance must be 0 along the fold, i.e. the seam line's fold edge must be on the cutting line. 
+        const pattern = this.drawing.pattern;
+        const ring = OutlineCheck.flatten( this.cuttingOutlinePath(), pattern.getPatternEquivalentOfMM(0.01) );
+        const onCuttingLine = function( p ) {
+            let min = Infinity;
+            for ( let i = 0; i < ring.length; i++ )
+                min = Math.min( min, OutlineCheck.pointSegmentDistance( [ p.x, p.y ], ring[i], ring[ ( i + 1 ) % ring.length ] ) );
+            return min <= pattern.getPatternEquivalentOfMM(0.01);
+        };
+        const mid = { x: ( fold.a.x + fold.b.x ) / 2, y: ( fold.a.y + fold.b.y ) / 2 };
+        if ( ! ( onCuttingLine( fold.a ) && onCuttingLine( fold.b ) && onCuttingLine( mid ) ) )
+        {
+            problems.push( { message: "Seam allowance along the fold must be 0", at: mid } );
+            return problems;
+        }
+
+        try {
+            this.unfoldedPolygon( pattern.getPatternEquivalentOfMM(0.5) );
+        } catch ( e ) {
+            problems.push( { message: e.message, at: mid } );
+        }
+
+        return problems;
+    }
+
+
+    //The straight edge this piece is cut on the fold of: { a, b } (points), or { problem, at }
+    foldLine()
+    {
+        const names = this.data.foldEdge;
+        if (( ! Array.isArray( names ) ) || ( names.length !== 2 ))
+            return { problem: "The fold edge must be two points" };
+
+        const n = this.detailNodes.length;
+        const index = names.map( name => this.detailNodes.findIndex( d => d.obj === name ) );
+        const missing = names.filter( ( name, i ) => index[i] < 0 );
+        if ( missing.length )
+            return { problem: "The fold edge point " + missing.join(" and ") + " isn't part of this piece" };
+
+        const nodes = index.map( i => this.detailNodes[i] );
+        if (( nodes[0].curveSegment ) || ( nodes[1].curveSegment ) || ( ! nodes[0].point ) || ( ! nodes[1].point ))
+            return { problem: "The fold edge must be between two points, not curves" };
+
+        const at = { x: ( nodes[0].point.x + nodes[1].point.x ) / 2, y: ( nodes[0].point.y + nodes[1].point.y ) / 2 };
+        if (( ( index[0] + 1 ) % n !== index[1] ) && ( ( index[1] + 1 ) % n !== index[0] ))
+            return { problem: "The fold edge must be two consecutive points of the piece", at: at };
+
+        return { a: nodes[0].point, b: nodes[1].point };
+    }
+
+
+    //The cutting polygon (as cuttingPolygon) of the whole piece, i.e. unfolded along its fold edge.
+    unfoldedPolygon( tolerance )
+    {
+        const fold = this.foldLine();
+        const ring = this.cuttingPolygon( tolerance );
+        const ax = fold.a.x, ay = fold.a.y, dx = fold.b.x - ax, dy = fold.b.y - ay, len = Math.hypot( dx, dy );
+        const side = p => ( dx * ( p[1] - ay ) - dy * ( p[0] - ax ) ) / len; //signed distance from the fold line
+        const eps = this.drawing.pattern.getPatternEquivalentOfMM(0.01);
+        const n = ring.length;
+
+        //The cutting line's edge along the fold: the longest edge with both ends on the fold line. 
+        let fold0 = -1, longest = 0;
+        for ( let i = 0; i < n; i++ )
+        {
+            const p = ring[i], q = ring[ ( i + 1 ) % n ];
+            if (( Math.abs( side( p ) ) <= eps ) && ( Math.abs( side( q ) ) <= eps ) && ( Math.hypot( q[0] - p[0], q[1] - p[1] ) > longest ))
+            {
+                fold0 = i;
+                longest = Math.hypot( q[0] - p[0], q[1] - p[1] );
+            }
+        }
+        if ( fold0 < 0 )
+            throw new Error( "The cutting line doesn't run along the fold" );
+
+        //From the end of the fold edge, around the piece to its start, without any other points along the fold at
+        //either end (they would be repeated by the mirror image).
+        let half = [];
+        for ( let i = 1; i <= n; i++ )
+            half.push( ring[ ( fold0 + i ) % n ] );
+        const onFold = p => Math.abs( side( p ) ) <= eps;
+        let first = 0, last = half.length - 1;
+        while (( first < last ) && onFold( half[ first + 1 ] ))
+            first++;
+        while (( last > first ) && onFold( half[ last - 1 ] ))
+            last--;
+        half = half.slice( first, last + 1 );
+
+        const sides = half.map( side ).filter( d => Math.abs( d ) > eps );
+        if ( sides.some( d => Math.sign( d ) !== Math.sign( sides[0] ) ) )
+            throw new Error( "The piece crosses its fold line" );
+
+        //Then back along the mirror image of the same points.
+        const reflect = function( p ) {
+            const t = ( ( p[0] - ax ) * dx + ( p[1] - ay ) * dy ) / ( len * len );
+            const fx = ax + t * dx, fy = ay + t * dy;
+            return [ 2 * fx - p[0], 2 * fy - p[1] ];
+        };
+        const mirrored = half.slice( 1, -1 ).reverse().map( reflect );
+        return half.concat( mirrored );
+    }
+
+
+    //An SVG transform that mirrors this piece across its fold line.
+    foldTransform()
+    {
+        const fold = this.foldLine();
+        const angle = Math.atan2( fold.b.y - fold.a.y, fold.b.x - fold.a.x ) * 180 / Math.PI;
+        return "translate(" + fold.a.x + "," + fold.a.y + ") rotate(" + angle + ") scale(1,-1) rotate(" + ( -angle ) + ") translate(" + ( -fold.a.x ) + "," + ( -fold.a.y ) + ")";
+    }
+
+
+    //A detached SVG group of the piece drawn as it is in the pattern, but with labels showing the given orientation
+    //(e.g. for its mirrored copy). Must have been drawn already.
+    drawCopy( orientation )
+    {
+        const svg = this.svg;
+        const node = document.createElementNS( "http://www.w3.org/2000/svg", "g" );
+        try {
+            this.svg = d3.select( node );
+            this.orientationOverride = orientation;
+            this.drawPiece( Object.assign( {}, this.lastEditorOptions, { thumbnail: false } ) );
+        } finally {
+            this.svg = svg;
+            this.orientationOverride = undefined;
+        }
+        node.querySelectorAll( "g.outline-warning" ).forEach( w => w.remove() );
+        return node;
+    }
+
+
     //Highlight the piece and circle each problem with its cutting line. These are for display only and are
     //removed from downloads.
     drawOutlineWarnings( g )
     {
         const check = this.checkCuttingOutline();
+        const problems = this.layoutProblems();
 
-        if ( check.problems.length === 0 )
+        if ( problems.length === 0 )
             return;
 
         const pattern = this.drawing.pattern;
@@ -5350,9 +5541,9 @@ class Piece {
                 .attr("stroke-width", 2 * px )
                 .attr("stroke-dasharray", ( 6 * px ) + "," + ( 3 * px ) )
                 .append("title")
-                .text( this.name + ": " + check.problems.map( p => p.message ).join(", ") );
+                .text( this.name + ": " + problems.map( p => p.message ).join(", ") );
 
-        for ( const p of check.problems )
+        for ( const p of problems )
         {
             if ( ! p.at )
                 continue;
@@ -5378,7 +5569,7 @@ class Piece {
         }
 
         //Problems without a location (e.g. the path not being closed) are shown by the piece name.
-        const unlocated = check.problems.filter( p => ! p.at );
+        const unlocated = problems.filter( p => ! p.at );
         if ( unlocated.length )
         {
             const bounds = new Bounds();
@@ -5500,6 +5691,7 @@ class Piece {
 
         const simplify = ( editorOptions.thumbnail ) && ( editorOptions.targetPiece === "all" );        
         const g = this.svg;
+        this.lastEditorOptions = editorOptions; //for drawCopy()
         g.selectAll().remove();
 
         if ( this.data.seamAllowance )
@@ -6888,14 +7080,14 @@ function doControls( graphdiv, editorOptions, pattern )
             const xmlString = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + serializer.serializeToString( svg );
             const imgData = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xmlString);
             
-            const isPrintLayout = svg.classList.contains("nested");
+            const layout = svg.getAttribute("data-layout"); //print or material, if showing a nested layout
 
             d3.select(this)
                 .attr( "href-lang", "image/svg+xml; charset=utf-8" )
                 .attr( "href", imgData )
                 .attr( "download", pattern.patternNumberAndName 
                                    + ( editorOptions.targetPiece.name ? " - " + editorOptions.targetPiece.name : "" ) 
-                                   + ( isPrintLayout ? " print layout " + svg.getAttribute("width") : "" ) //the roll width
+                                   + ( layout ? " " + layout + " layout " + svg.getAttribute("width") : "" ) //the roll width
                                    + " " + pattern.getDate() + ".svg" );
         };
 
@@ -7054,38 +7246,50 @@ function doControls( graphdiv, editorOptions, pattern )
 }
 
 
-//An optional mode for the download view, in which the pieces are nested (arranged) to use as little of a roll 
-//of paper as possible. The nested layout replaces the pattern drawing, so the size and download buttons apply to it. 
-//editorOptions.printWidth: the default printable roll width in mm.
-//editorOptions.updatePrintWidth: if set, the action to callback (with printWidth) when the user changes the width.
+//Optional modes for the download view, in which the pieces are nested (arranged) to use as little of a roll as
+//possible. The nested layout replaces the pattern drawing, so the size and download buttons apply to it.
+//  Print layout: each piece once, as drawn, onto a roll of paper, with rulers to check it printed at 100%.
+//  Material layout: the pieces as cut from the material, see Nesting.
+//editorOptions.printWidth, materialWidth: the default widths in mm.
+//editorOptions.updatePrintWidth, updateMaterialWidth: if set, the action to callback (with printWidth or
+//materialWidth) when the user changes the width.
 function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
 {
-    let nesting;
-    let patternSvg; //the pattern drawing, while the layout is shown in its place
+    const modes = {
+        print:    { label: "Print layout", title: "Arrange the pieces to use as little paper as possible",
+                    widthLabel: "Roll width (mm) ", widthTitle: "The printable width of your roll of paper",
+                    width: editorOptions.printWidth || 914, option: "printWidth", callback: editorOptions.updatePrintWidth,
+                    rulers: true },
+        material: { label: "Material layout", title: "Arrange the pieces, as they are to be cut, to use as little material as possible",
+                    widthLabel: "Material width (mm) ", widthTitle: "The width of the material",
+                    width: editorOptions.materialWidth || 980, option: "materialWidth", callback: editorOptions.updateMaterialWidth,
+                    rulers: false }
+    };
+    let mode; //undefined while showing the pattern
+    let patternSvg; //the pattern drawing, while a layout is shown in its place
 
     const modeGrp = controls.append("div").attr("class","btn-group print-layout-mode").attr("style","margin-right:16px");
-    const patternButton = modeGrp.append("a")
+    const modeButtons = {};
+    modeButtons.pattern = modeGrp.append("a")
                                  .attr("class", "btn btn-primary")
                                  .attr("title", "The pieces as drawn")
                                  .html( 'Pattern' );
-    const layoutButton = modeGrp.append("a")
+    for ( const m in modes )
+        modeButtons[m] = modeGrp.append("a")
                                 .attr("class", "btn btn-default")
-                                .attr("title", "Arrange the pieces to use as little paper as possible")
-                                .html( 'Print layout' );
+                                .attr("title", modes[m].title )
+                                .html( modes[m].label );
 
     const layoutControls = controls.append("span")
                                    .attr("class", "print-layout-controls")
                                    .style("display", "none")
                                    .style("margin-right", "16px");
-    layoutControls.append("label")
-                  .attr("title", "The printable width of your roll of paper")
-                  .text( "Roll width (mm) " );
+    const widthLabel = layoutControls.append("label");
     const widthInput = layoutControls.append("input")
                                      .attr("type", "number")
                                      .attr("min", "100")
                                      .attr("step", "1")
-                                     .style("width", "6em")
-                                     .property("value", editorOptions.printWidth || 914 );
+                                     .style("width", "6em");
     const startButton = layoutControls.append("a")
                                       .attr("class", "btn btn-default")
                                       .attr("title", "Arrange the pieces again")
@@ -7115,13 +7319,18 @@ function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
         controls.select("span.dimensions").text( " " + svg.getAttribute("data-orig-width") + " x " + svg.getAttribute("data-orig-height") );
     };
 
-    const showLayout = function() {
-        if ( ! nesting?.best )
+    const showPattern = function() {
+        if ( patternSvg )
+            showSvg( patternSvg );
+    };
+
+    const showLayout = function( m ) {
+        if (( m !== mode ) || ( ! modes[m].nesting?.best ))
             return;
         const current = graphdiv.select("svg.pattern-drawing").node();
         if ( current && ! current.classList.contains("nested") )
             patternSvg = current;
-        showSvg( nesting.layoutSVG() );
+        showSvg( modes[m].nesting.layoutSVG() );
     };
 
     const setStatus = function( text, isError ) {
@@ -7129,8 +7338,8 @@ function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
         status.style( "color", isError ? "#d00000" : null );
     };
 
-    const describe = function() {
-        return Math.round( nesting.length() ) + "mm of roll, " + Math.round( 100 * nesting.density() ) + "% used.";
+    const describe = function( nesting ) {
+        return nesting.pieceCount() + " pieces in " + Math.round( nesting.length() ) + "mm, " + Math.round( 100 * nesting.density() ) + "% used.";
     };
 
     const setRunning = function( running ) {
@@ -7139,67 +7348,86 @@ function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
     };
 
     const start = function() {
-        nesting?.stop();
-        nesting = new Nesting( pattern, { width: Number( widthInput.property("value") ), rulers: true } );
+        const m = mode;
+        const settings = modes[m];
+        settings.nesting?.stop();
+        showPattern(); //until there is a layout for these settings
+        const nesting = new Nesting( pattern, { mode: m, width: settings.width, separation: 3, rulers: settings.rulers } );
+        settings.nesting = nesting;
         setRunning( true );
-        setStatus( "Arranging " + nesting.pieces.length + " pieces..." );
+        setStatus( "Arranging " + nesting.pieceCount() + " pieces..." );
         nesting.start(
             function() { //progress
-                setStatus( "Arranging " + nesting.pieces.length + " pieces... " + describe() );
-                showLayout();
+                if ( m !== mode ) return;
+                setStatus( "Arranging... " + describe( nesting ) );
+                showLayout( m );
             },
             function() { //finished
+                if ( m !== mode ) return;
                 setRunning( false );
-                setStatus( describe() );
-                showLayout();
+                setStatus( describe( nesting ) );
+                showLayout( m );
             },
             function( message ) {
+                if ( m !== mode ) return;
                 setRunning( false );
-                setStatus( "Can't create a print layout. " + message, true );
+                setStatus( "Can't create a " + settings.label.toLowerCase() + ". " + message, true );
             } );
     };
 
     const stop = function() {
+        const nesting = modes[mode]?.nesting;
         if ( ! nesting?.running )
             return;
         nesting.stop();
         setRunning( false );
-        setStatus( nesting.best ? describe() : "Stopped." );
+        setStatus( nesting.best ? describe( nesting ) : "Stopped." );
     };
 
-    patternButton.on("click", function() {
+    const selectMode = function( m ) {
         stop();
-        patternButton.attr("class", "btn btn-primary");
-        layoutButton.attr("class", "btn btn-default");
-        layoutControls.style("display", "none");
-        if ( patternSvg )
-            showSvg( patternSvg );
-    });
-
-    layoutButton.on("click", function() {
-        patternButton.attr("class", "btn btn-default");
-        layoutButton.attr("class", "btn btn-primary");
-        layoutControls.style("display", null);
-        if (( nesting?.best ) && ( nesting.options.width === Number( widthInput.property("value") ) ))
-            showLayout();
+        mode = m;
+        for ( const b in modeButtons )
+            modeButtons[b].attr( "class", "btn " + ( b === ( m ?? "pattern" ) ? "btn-primary" : "btn-default" ) );
+        layoutControls.style( "display", m ? null : "none" );
+        if ( ! m )
+        {
+            showPattern();
+            return;
+        }
+        const settings = modes[m];
+        widthLabel.attr( "title", settings.widthTitle ).text( settings.widthLabel );
+        widthInput.property( "value", settings.width );
+        if ( settings.nesting?.best && ( settings.nesting.options.width === settings.width ) )
+        {
+            setRunning( false );
+            setStatus( describe( settings.nesting ) );
+            showLayout( m );
+        }
         else
             start();
-    });
+    };
+
+    modeButtons.pattern.on("click", function() { selectMode( undefined ); } );
+    for ( const m in modes )
+        modeButtons[m].on("click", function() { selectMode( m ); } );
 
     startButton.on("click", start );
     stopButton.on("click", stop );
 
     widthInput.on("change", function() {
         const width = Number( widthInput.property("value") );
-        if (( ! isFinite( width ) ) || ( width < 100 ))
+        if (( ! isFinite( width ) ) || ( width < 100 ) || ( ! mode ))
             return;
 
-        editorOptions.printWidth = width;
-        if ( editorOptions.updatePrintWidth && ( typeof goGraph === "function" ) )
+        const settings = modes[mode];
+        settings.width = width;
+        editorOptions[ settings.option ] = width;
+        if ( settings.callback && ( typeof goGraph === "function" ) )
         {
             const kvpSet = newkvpSet(true);
-            kvpSet.add( 'printWidth', width );
-            goGraph( editorOptions.interactionPrefix + ':' + editorOptions.updatePrintWidth, fakeEvent(), kvpSet );
+            kvpSet.add( settings.option, width );
+            goGraph( editorOptions.interactionPrefix + ':' + settings.callback, fakeEvent(), kvpSet );
         }
         start();
     });
@@ -9839,7 +10067,13 @@ class Expression {
 //Nests (arranges) the pieces of a pattern onto a strip of a given width, e.g. a roll of paper, using as little
 //of its length as possible. Uses the sparrow nesting heuristic (lib/sparrow), running in a Web Worker.
 //
-//Currently for printing: each piece in the layout is placed once, as drawn, and may be rotated to any angle.
+//Two modes:
+//  print: each piece in the layout is placed once, as drawn (a piece on the fold as the half that is drawn), e.g. to
+//         print the pattern pieces onto a roll of paper.
+//  material: the pieces as cut from the material: a piece on the fold (foldEdge) unfolded into the whole piece, a
+//         piece with includeMirror also as its mirror image (e.g. the RIGHT for a LEFT, labelled as such), and
+//         each quantity times. 
+//Pieces may be rotated to any angle, but are never mirrored except as above.
 //
 //Every piece must be included: if any piece can't be (e.g. its cutting line crosses itself, or it is too wide for
 //the roll) then start() refuses, listing them in its error. Only for testing, allowMissingPieces: true lays out the rest.
@@ -9849,7 +10083,7 @@ class Expression {
 //has printed at 100%.
 //
 //Usage:
-//  const nesting = new Nesting( pattern, { width: 914, separation: 3, tolerance: 0.5, seconds: 30, rulers: true } ); //lengths in mm
+//  const nesting = new Nesting( pattern, { mode: "print", width: 914, separation: 3, tolerance: 0.5, seconds: 30, rulers: true } ); //lengths in mm
 //  nesting.start( onProgress, onFinished, onError );  //onProgress( nesting ) each time a shorter layout is found
 //  nesting.stop();  //optional, keeps the best layout found so far
 //  const svg = nesting.layoutSVG();  //the pieces as drawn, so the pattern must have been drawn first
@@ -9859,46 +10093,61 @@ class Nesting {
     constructor( pattern, options )
     {
         this.pattern = pattern;
-        this.options = Object.assign( { width: 914, separation: 3, tolerance: 0.5, seconds: 30, seed: 1, rulers: false, allowMissingPieces: false }, options ); //mm, s
+        this.options = Object.assign( { mode: "print", width: 914, separation: 3, tolerance: 0.5, seconds: 30, seed: 1, rulers: false, allowMissingPieces: false }, options ); //mm, s
         this.margin = this.options.rulers ? 12 : 0; //mm kept clear for the rulers along the top and left edges
-        this.pieces = [];   //indexed by item id
+        this.copies = [];   //what each item is, indexed by item id: { piece, kind: "asDrawn"|"mirror"|"unfolded", demand }
         this.skipped = [];  //pieces that can't be included: [ { piece, reason } ]
         this.best = undefined; //the shortest layout found so far, a jagua-rs ExtSPSolution (in mm)
+        this.rendered = []; //SVG of each copy, made when first needed
 
+        const material = this.options.mode === "material";
         const unitsPerMM = pattern.getPatternEquivalentOfMM(1);
+        const tolerance = this.options.tolerance * unitsPerMM;
         const items = [];
 
         for( const p of pattern.layoutPieces() )
         {
-            const check = p.checkCuttingOutline();
-            if ( check.problems.length )
+            const problems = material ? p.layoutProblems() : p.checkCuttingOutline().problems;
+            if ( problems.length )
             {
-                this.skipped.push( { piece: p, reason: check.problems.map( q => q.message ).join(", ") } );
+                this.skipped.push( { piece: p, reason: problems.map( q => q.message ).join(", ") } );
                 continue;
             }
 
-            const polygon = p.cuttingPolygon( this.options.tolerance * unitsPerMM );
+            const polygon = p.cuttingPolygon( tolerance );
             if (( ! polygon ) || ( polygon.length < 3 ))
             {
                 this.skipped.push( { piece: p, reason: "No cutting line" } );
                 continue;
             }
 
+            //Pieces are drawn with y downwards, so this is a mirror image left to right. Reversed, so that it goes
+            //round in the same direction as the original. 
+            const mirrored = () => polygon.map( pt => [ -pt[0], pt[1] ] ).reverse();
+            const demand = material ? Math.max( 1, Math.round( Number( p.data.quantity ) || 1 ) ) : 1;
+            const copies = ! material              ? [ { kind: "asDrawn", polygon: polygon } ]
+                         : p.data.foldEdge         ? [ { kind: "unfolded", polygon: p.unfoldedPolygon( tolerance ) } ]
+                         : p.data.includeMirror    ? [ { kind: "asDrawn", polygon: polygon }, { kind: "mirror", polygon: mirrored() } ]
+                         :                           [ { kind: "asDrawn", polygon: polygon } ];
+
             //The narrowest the piece can be, at any angle, plus the gap to each edge of the roll.
-            const needs = Nesting.minimumWidth( polygon ) / unitsPerMM + 2 * this.options.separation + this.margin;
+            const needs = Math.max( ...copies.map( c => Nesting.minimumWidth( c.polygon ) ) ) / unitsPerMM + 2 * this.options.separation + this.margin;
             if ( needs > this.options.width )
             {
-                this.skipped.push( { piece: p, reason: "Needs a roll at least " + Math.ceil( needs ) + "mm wide" } );
+                this.skipped.push( { piece: p, reason: "Needs " + ( material ? "material" : "a roll" ) + " at least " + Math.ceil( needs ) + "mm wide" } );
                 continue;
             }
 
-            items.push( {
-                id: this.pieces.length,
-                demand: 1,
-                orientation: { rotation: { mode: "continuous" } },
-                shape: { type: "simple_polygon", data: polygon.map( pt => [ pt[0] / unitsPerMM, pt[1] / unitsPerMM ] ) }
-            } );
-            this.pieces.push( p );
+            for ( const c of copies )
+            {
+                items.push( {
+                    id: this.copies.length,
+                    demand: demand,
+                    orientation: { rotation: { mode: "continuous" } },
+                    shape: { type: "simple_polygon", data: c.polygon.map( pt => [ pt[0] / unitsPerMM, pt[1] / unitsPerMM ] ) }
+                } );
+                this.copies.push( { piece: p, kind: c.kind, demand: demand } );
+            }
         }
 
         //The strip extends to the right (x) and its height (y) is the roll width, less the space for the rulers.
@@ -9979,6 +10228,13 @@ class Nesting {
     }
 
 
+    //How many pieces are to be placed.
+    pieceCount()
+    {
+        return this.copies.reduce( ( n, c ) => n + c.demand, 0 );
+    }
+
+
     //Length of roll used, in mm, including the space for the ruler.
     length()
     {
@@ -10013,6 +10269,7 @@ class Nesting {
         //and as long as needed.
         const svg = document.createElementNS( ns, "svg" );
         svg.setAttribute( "class", "pattern-drawing nested " + pattern.units );
+        svg.setAttribute( "data-layout", this.options.mode );
         svg.setAttribute( "viewBox", "0 0 " + width + " " + length );
         svg.setAttribute( "width", width + svgUnits );
         svg.setAttribute( "height", length + svgUnits );
@@ -10037,21 +10294,153 @@ class Nesting {
         strip.setAttribute( "transform", "translate(" + width + "," + round( margin ) + ") rotate(90)" );
         svg.appendChild( strip );
 
+        let count = 0;
         for ( const placed of this.best.layout.placed_items )
         {
-            const piece = this.pieces[ placed.item_id ];
             const t = placed.transformation;
-            if (( ! piece?.svg ) || t.reflected )
+            if (( ! this.copies[ placed.item_id ] ) || t.reflected )
                 continue; //not expected; we don't allow reflection
 
-            const g = piece.svg.node().cloneNode( true );
-            g.querySelectorAll( "g.outline-warning" ).forEach( w => w.remove() );
-            Nesting.renameIds( g, "nested-" );
+            const g = this.render( placed.item_id ).cloneNode( true );
+            Nesting.renameIds( g, "nested" + ( ++count ) + "-" ); //unique, even for several of the same piece
             g.setAttribute( "transform", "translate(" + round( t.translation[0] * unitsPerMM ) + "," + round( t.translation[1] * unitsPerMM ) + ") rotate(" + round( t.rotation ) + ")" );
             strip.appendChild( g );
         }
 
         return svg;
+    }
+
+
+    //The SVG of a copy of a piece, in its own coordinates (i.e. as the polygon given to the solver).
+    render( id )
+    {
+        if ( this.rendered[ id ] )
+            return this.rendered[ id ];
+
+        const copy = this.copies[ id ];
+        const piece = copy.piece;
+        let g;
+
+        if ( copy.kind === "mirror" )
+        {
+            g = Nesting.mirrorWithReadableText( piece.drawCopy( Piece.oppositeOrientation( piece.data.orientation ) ) );
+        }
+        else
+        {
+            g = piece.svg.node().cloneNode( true );
+            g.querySelectorAll( "g.outline-warning" ).forEach( w => w.remove() );
+            g.removeAttribute( "transform" ); //the piece's mx/my
+
+            if ( copy.kind === "unfolded" )
+                g = Nesting.unfold( piece, g );
+        }
+
+        g.setAttribute( "class", "nested-piece " + copy.kind );
+        this.rendered[ id ] = g;
+        return g;
+    }
+
+
+    //The drawn piece plus its mirror image across its fold edge, as a single piece. The mirrored half has no text
+    //(that is on the drawn half), and the two cutting lines are replaced by the cutting line of the whole piece.
+    static unfold( piece, half )
+    {
+        const ns = "http://www.w3.org/2000/svg";
+        const g = document.createElementNS( ns, "g" );
+        const other = half.cloneNode( true );
+        other.querySelectorAll( "text, path[visibility='hidden']" ).forEach( e => e.remove() );
+        other.querySelectorAll( "[id]" ).forEach( e => e.removeAttribute( "id" ) );
+        other.setAttribute( "transform", piece.foldTransform() );
+
+        const cuttingLineClass = piece.data.seamAllowance ? "seamallowance" : "seamline";
+        const cuttingLine = half.querySelector( "path." + cuttingLineClass )?.cloneNode( false );
+        if ( cuttingLine )
+        {
+            half.querySelectorAll( "path." + cuttingLineClass ).forEach( e => e.remove() );
+            other.querySelectorAll( "path." + cuttingLineClass ).forEach( e => e.remove() );
+            const outline = piece.unfoldedPolygon( piece.drawing.pattern.getPatternEquivalentOfMM(0.05) );
+            cuttingLine.setAttribute( "d", "M" + outline.map( p => Math.round( p[0] * 1000 ) / 1000 + "," + Math.round( p[1] * 1000 ) / 1000 ).join(" L") + " Z" );
+            cuttingLine.removeAttribute( "id" );
+        }
+
+        g.appendChild( half );
+        g.appendChild( other );
+        if ( cuttingLine )
+            g.appendChild( cuttingLine );
+        return g;
+    }
+
+
+    //Mirror a drawn piece left to right (x -> -x), keeping its text readable rather than back to front.
+    //  Text placed at a point (labels, lengths): flipped back about its own anchor, and aligned to the other end so
+    //  that it stays within the mirrored piece.
+    //  Text along a path (labels along seam lines): moved out of the mirror onto a mirrored copy of its path, reversed
+    //  so that it still reads left to right and stays on the same side of the line.
+    static mirrorWithReadableText( piece )
+    {
+        const ns = "http://www.w3.org/2000/svg", xlink = "http://www.w3.org/1999/xlink";
+        const g = document.createElementNS( ns, "g" );
+        const upright = document.createElementNS( ns, "g" );
+        piece.setAttribute( "transform", "scale(-1,1)" );
+        g.appendChild( piece );
+        g.appendChild( upright );
+
+        for ( const text of [ ...piece.querySelectorAll( "text" ) ] )
+        {
+            const textPath = text.querySelector( "textPath" );
+            if ( textPath )
+            {
+                const href = textPath.getAttributeNS( xlink, "href" ) || textPath.getAttribute( "href" );
+                const guide = href && piece.querySelector( "[id='" + href.substring( 1 ).replace( /'/g, "\\'" ) + "']" );
+                if ( ! guide )
+                {
+                    text.remove();
+                    continue;
+                }
+                const mirroredGuide = guide.cloneNode( false );
+                mirroredGuide.setAttribute( "id", guide.getAttribute( "id" ) + "-mirrored" );
+                mirroredGuide.setAttribute( "d", Nesting.mirrorAndReversePath( guide.getAttribute( "d" ) ) );
+                textPath.setAttributeNS( xlink, "xlink:href", "#" + mirroredGuide.getAttribute( "id" ) );
+                upright.appendChild( mirroredGuide );
+                upright.appendChild( text );
+            }
+            else
+            {
+                const x = parseFloat( text.getAttribute( "x" ) ) || 0;
+                text.setAttribute( "transform", ( text.getAttribute( "transform" ) || "" ) + " translate(" + x + ",0) scale(-1,1) translate(" + ( -x ) + ",0)" );
+                const anchor = text.getAttribute( "text-anchor" );
+                text.setAttribute( "text-anchor", anchor === "middle" ? "middle" : anchor === "end" ? "start" : "end" );
+            }
+        }
+        return g;
+    }
+
+
+    //A path (absolute M, L and C, as used for labels along paths) mirrored left to right (x -> -x) and reversed.
+    static mirrorAndReversePath( d )
+    {
+        const segments = [];
+        let current;
+        for ( const c of OutlineCheck.parsePath( d ) )
+        {
+            if ( c.c === "M" )
+                current = [ c.v[0], c.v[1] ];
+            else if ( c.c === "L" )
+            {
+                segments.push( { from: current } );
+                current = [ c.v[0], c.v[1] ];
+            }
+            else if ( c.c === "C" )
+            {
+                segments.push( { from: current, c1: [ c.v[0], c.v[1] ], c2: [ c.v[2], c.v[3] ] } );
+                current = [ c.v[4], c.v[5] ];
+            }
+        }
+        const xy = p => ( -p[0] ) + "," + p[1];
+        let path = "M" + xy( current );
+        for ( const s of segments.reverse() )
+            path += s.c1 ? " C" + xy( s.c2 ) + " " + xy( s.c1 ) + " " + xy( s.from ) : " L" + xy( s.from );
+        return path;
     }
 
 

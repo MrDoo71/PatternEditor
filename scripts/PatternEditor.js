@@ -938,14 +938,14 @@ function doControls( graphdiv, editorOptions, pattern )
             const xmlString = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + serializer.serializeToString( svg );
             const imgData = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xmlString);
             
-            const isPrintLayout = svg.classList.contains("nested");
+            const layout = svg.getAttribute("data-layout"); //print or material, if showing a nested layout
 
             d3.select(this)
                 .attr( "href-lang", "image/svg+xml; charset=utf-8" )
                 .attr( "href", imgData )
                 .attr( "download", pattern.patternNumberAndName 
                                    + ( editorOptions.targetPiece.name ? " - " + editorOptions.targetPiece.name : "" ) 
-                                   + ( isPrintLayout ? " print layout " + svg.getAttribute("width") : "" ) //the roll width
+                                   + ( layout ? " " + layout + " layout " + svg.getAttribute("width") : "" ) //the roll width
                                    + " " + pattern.getDate() + ".svg" );
         };
 
@@ -1104,38 +1104,50 @@ function doControls( graphdiv, editorOptions, pattern )
 }
 
 
-//An optional mode for the download view, in which the pieces are nested (arranged) to use as little of a roll 
-//of paper as possible. The nested layout replaces the pattern drawing, so the size and download buttons apply to it. 
-//editorOptions.printWidth: the default printable roll width in mm.
-//editorOptions.updatePrintWidth: if set, the action to callback (with printWidth) when the user changes the width.
+//Optional modes for the download view, in which the pieces are nested (arranged) to use as little of a roll as
+//possible. The nested layout replaces the pattern drawing, so the size and download buttons apply to it.
+//  Print layout: each piece once, as drawn, onto a roll of paper, with rulers to check it printed at 100%.
+//  Material layout: the pieces as cut from the material, see Nesting.
+//editorOptions.printWidth, materialWidth: the default widths in mm.
+//editorOptions.updatePrintWidth, updateMaterialWidth: if set, the action to callback (with printWidth or
+//materialWidth) when the user changes the width.
 function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
 {
-    let nesting;
-    let patternSvg; //the pattern drawing, while the layout is shown in its place
+    const modes = {
+        print:    { label: "Print layout", title: "Arrange the pieces to use as little paper as possible",
+                    widthLabel: "Roll width (mm) ", widthTitle: "The printable width of your roll of paper",
+                    width: editorOptions.printWidth || 914, option: "printWidth", callback: editorOptions.updatePrintWidth,
+                    rulers: true },
+        material: { label: "Material layout", title: "Arrange the pieces, as they are to be cut, to use as little material as possible",
+                    widthLabel: "Material width (mm) ", widthTitle: "The width of the material",
+                    width: editorOptions.materialWidth || 980, option: "materialWidth", callback: editorOptions.updateMaterialWidth,
+                    rulers: false }
+    };
+    let mode; //undefined while showing the pattern
+    let patternSvg; //the pattern drawing, while a layout is shown in its place
 
     const modeGrp = controls.append("div").attr("class","btn-group print-layout-mode").attr("style","margin-right:16px");
-    const patternButton = modeGrp.append("a")
+    const modeButtons = {};
+    modeButtons.pattern = modeGrp.append("a")
                                  .attr("class", "btn btn-primary")
                                  .attr("title", "The pieces as drawn")
                                  .html( 'Pattern' );
-    const layoutButton = modeGrp.append("a")
+    for ( const m in modes )
+        modeButtons[m] = modeGrp.append("a")
                                 .attr("class", "btn btn-default")
-                                .attr("title", "Arrange the pieces to use as little paper as possible")
-                                .html( 'Print layout' );
+                                .attr("title", modes[m].title )
+                                .html( modes[m].label );
 
     const layoutControls = controls.append("span")
                                    .attr("class", "print-layout-controls")
                                    .style("display", "none")
                                    .style("margin-right", "16px");
-    layoutControls.append("label")
-                  .attr("title", "The printable width of your roll of paper")
-                  .text( "Roll width (mm) " );
+    const widthLabel = layoutControls.append("label");
     const widthInput = layoutControls.append("input")
                                      .attr("type", "number")
                                      .attr("min", "100")
                                      .attr("step", "1")
-                                     .style("width", "6em")
-                                     .property("value", editorOptions.printWidth || 914 );
+                                     .style("width", "6em");
     const startButton = layoutControls.append("a")
                                       .attr("class", "btn btn-default")
                                       .attr("title", "Arrange the pieces again")
@@ -1165,13 +1177,18 @@ function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
         controls.select("span.dimensions").text( " " + svg.getAttribute("data-orig-width") + " x " + svg.getAttribute("data-orig-height") );
     };
 
-    const showLayout = function() {
-        if ( ! nesting?.best )
+    const showPattern = function() {
+        if ( patternSvg )
+            showSvg( patternSvg );
+    };
+
+    const showLayout = function( m ) {
+        if (( m !== mode ) || ( ! modes[m].nesting?.best ))
             return;
         const current = graphdiv.select("svg.pattern-drawing").node();
         if ( current && ! current.classList.contains("nested") )
             patternSvg = current;
-        showSvg( nesting.layoutSVG() );
+        showSvg( modes[m].nesting.layoutSVG() );
     };
 
     const setStatus = function( text, isError ) {
@@ -1179,8 +1196,8 @@ function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
         status.style( "color", isError ? "#d00000" : null );
     };
 
-    const describe = function() {
-        return Math.round( nesting.length() ) + "mm of roll, " + Math.round( 100 * nesting.density() ) + "% used.";
+    const describe = function( nesting ) {
+        return nesting.pieceCount() + " pieces in " + Math.round( nesting.length() ) + "mm, " + Math.round( 100 * nesting.density() ) + "% used.";
     };
 
     const setRunning = function( running ) {
@@ -1189,67 +1206,86 @@ function doPrintLayoutControls( graphdiv, controls, editorOptions, pattern )
     };
 
     const start = function() {
-        nesting?.stop();
-        nesting = new Nesting( pattern, { width: Number( widthInput.property("value") ), rulers: true } );
+        const m = mode;
+        const settings = modes[m];
+        settings.nesting?.stop();
+        showPattern(); //until there is a layout for these settings
+        const nesting = new Nesting( pattern, { mode: m, width: settings.width, separation: 3, rulers: settings.rulers } );
+        settings.nesting = nesting;
         setRunning( true );
-        setStatus( "Arranging " + nesting.pieces.length + " pieces..." );
+        setStatus( "Arranging " + nesting.pieceCount() + " pieces..." );
         nesting.start(
             function() { //progress
-                setStatus( "Arranging " + nesting.pieces.length + " pieces... " + describe() );
-                showLayout();
+                if ( m !== mode ) return;
+                setStatus( "Arranging... " + describe( nesting ) );
+                showLayout( m );
             },
             function() { //finished
+                if ( m !== mode ) return;
                 setRunning( false );
-                setStatus( describe() );
-                showLayout();
+                setStatus( describe( nesting ) );
+                showLayout( m );
             },
             function( message ) {
+                if ( m !== mode ) return;
                 setRunning( false );
-                setStatus( "Can't create a print layout. " + message, true );
+                setStatus( "Can't create a " + settings.label.toLowerCase() + ". " + message, true );
             } );
     };
 
     const stop = function() {
+        const nesting = modes[mode]?.nesting;
         if ( ! nesting?.running )
             return;
         nesting.stop();
         setRunning( false );
-        setStatus( nesting.best ? describe() : "Stopped." );
+        setStatus( nesting.best ? describe( nesting ) : "Stopped." );
     };
 
-    patternButton.on("click", function() {
+    const selectMode = function( m ) {
         stop();
-        patternButton.attr("class", "btn btn-primary");
-        layoutButton.attr("class", "btn btn-default");
-        layoutControls.style("display", "none");
-        if ( patternSvg )
-            showSvg( patternSvg );
-    });
-
-    layoutButton.on("click", function() {
-        patternButton.attr("class", "btn btn-default");
-        layoutButton.attr("class", "btn btn-primary");
-        layoutControls.style("display", null);
-        if (( nesting?.best ) && ( nesting.options.width === Number( widthInput.property("value") ) ))
-            showLayout();
+        mode = m;
+        for ( const b in modeButtons )
+            modeButtons[b].attr( "class", "btn " + ( b === ( m ?? "pattern" ) ? "btn-primary" : "btn-default" ) );
+        layoutControls.style( "display", m ? null : "none" );
+        if ( ! m )
+        {
+            showPattern();
+            return;
+        }
+        const settings = modes[m];
+        widthLabel.attr( "title", settings.widthTitle ).text( settings.widthLabel );
+        widthInput.property( "value", settings.width );
+        if ( settings.nesting?.best && ( settings.nesting.options.width === settings.width ) )
+        {
+            setRunning( false );
+            setStatus( describe( settings.nesting ) );
+            showLayout( m );
+        }
         else
             start();
-    });
+    };
+
+    modeButtons.pattern.on("click", function() { selectMode( undefined ); } );
+    for ( const m in modes )
+        modeButtons[m].on("click", function() { selectMode( m ); } );
 
     startButton.on("click", start );
     stopButton.on("click", stop );
 
     widthInput.on("change", function() {
         const width = Number( widthInput.property("value") );
-        if (( ! isFinite( width ) ) || ( width < 100 ))
+        if (( ! isFinite( width ) ) || ( width < 100 ) || ( ! mode ))
             return;
 
-        editorOptions.printWidth = width;
-        if ( editorOptions.updatePrintWidth && ( typeof goGraph === "function" ) )
+        const settings = modes[mode];
+        settings.width = width;
+        editorOptions[ settings.option ] = width;
+        if ( settings.callback && ( typeof goGraph === "function" ) )
         {
             const kvpSet = newkvpSet(true);
-            kvpSet.add( 'printWidth', width );
-            goGraph( editorOptions.interactionPrefix + ':' + editorOptions.updatePrintWidth, fakeEvent(), kvpSet );
+            kvpSet.add( settings.option, width );
+            goGraph( editorOptions.interactionPrefix + ':' + settings.callback, fakeEvent(), kvpSet );
         }
         start();
     });

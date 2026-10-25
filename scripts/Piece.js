@@ -1223,7 +1223,7 @@ class Piece {
                 text=text.replace( "%pName%", this.name );
 
             if ( text.includes( "%pOrientation%" ) )
-                text=text.replace( "%pOrientation%", panel.orientation );
+                text=text.replace( "%pOrientation%", this.labelOrientation( panel ) );
 
             if ( text.includes( "%pQuantity%" ) )
                 text=text.replace( "%pQuantity%", panel.quantity );
@@ -1232,7 +1232,7 @@ class Piece {
                 text=text.replace( "%pAnnotation%", panel.annotation );
 
             if ( text.includes( "%wOnFold%" ) )
-                text=text.replace( "%wOnFold%", panel.onFold ? "on fold" : "" );
+                text=text.replace( "%wOnFold%", ( this.data.foldEdge || panel.onFold ) ? "on fold" : "" );
 
             if ( text.includes( "%pFoldPosition%" ) )
                 text=text.replace( "%pFoldPosition%", panel.foldPosition );
@@ -1473,13 +1473,204 @@ class Piece {
     }
 
 
+    //The orientation shown on labels (%pOrientation%): the piece's own LEFT/RIGHT, or (for files from older versions
+    //and Seamly2D) the label data's - unless the piece is on the fold, so neither left nor right.
+    //orientationOverride is set while drawing the mirrored copy.
+    labelOrientation( panel )
+    {
+        if ( this.orientationOverride !== undefined )
+            return this.orientationOverride;
+        if ( this.data.orientation !== undefined )
+            return this.data.orientation;
+        return this.data.foldEdge ? "" : ( panel?.orientation ?? "" );
+    }
+
+
+    //The opposite of LEFT/RIGHT.
+    static oppositeOrientation( orientation )
+    {
+        return orientation === "LEFT" ? "RIGHT" : orientation === "RIGHT" ? "LEFT" : orientation;
+    }
+
+
+    //Everything that would stop this piece being laid out: problems with its cutting line, and with the layout
+    //settings (orientation, includeMirror, foldEdge). [ { message, at } ]
+    layoutProblems()
+    {
+        if ( this.ignore )
+            return [];
+
+        return this.checkCuttingOutline().problems.concat( this.checkLayoutSettings() );
+    }
+
+
+    //Check the piece's layout settings:
+    //  orientation: "LEFT", "RIGHT" or absent
+    //  includeMirror: true if the material layout also needs the mirror image (e.g. the RIGHT for a LEFT)
+    //  foldEdge: [ nodeName, nodeName ] two consecutive points of the piece, the straight edge it is cut on the fold of
+    checkLayoutSettings()
+    {
+        const problems = [];
+        const data = this.data;
+
+        if (( data.orientation !== undefined ) && ( data.orientation !== "" ) && ( data.orientation !== "LEFT" ) && ( data.orientation !== "RIGHT" ))
+            problems.push( { message: "Orientation must be LEFT or RIGHT, not " + data.orientation } );
+
+        if ( data.includeMirror && ( data.orientation !== "LEFT" ) && ( data.orientation !== "RIGHT" ) )
+            problems.push( { message: "A piece with a mirrored copy must be LEFT or RIGHT" } );
+
+        if ( data.foldEdge === undefined )
+            return problems;
+
+        if ( data.includeMirror )
+            problems.push( { message: "A piece on the fold can't also have a mirrored copy" } );
+
+        const fold = this.foldLine();
+        if ( fold.problem )
+        {
+            problems.push( { message: fold.problem, at: fold.at } );
+            return problems;
+        }
+
+        //The seam allowance must be 0 along the fold, i.e. the seam line's fold edge must be on the cutting line. 
+        const pattern = this.drawing.pattern;
+        const ring = OutlineCheck.flatten( this.cuttingOutlinePath(), pattern.getPatternEquivalentOfMM(0.01) );
+        const onCuttingLine = function( p ) {
+            let min = Infinity;
+            for ( let i = 0; i < ring.length; i++ )
+                min = Math.min( min, OutlineCheck.pointSegmentDistance( [ p.x, p.y ], ring[i], ring[ ( i + 1 ) % ring.length ] ) );
+            return min <= pattern.getPatternEquivalentOfMM(0.01);
+        };
+        const mid = { x: ( fold.a.x + fold.b.x ) / 2, y: ( fold.a.y + fold.b.y ) / 2 };
+        if ( ! ( onCuttingLine( fold.a ) && onCuttingLine( fold.b ) && onCuttingLine( mid ) ) )
+        {
+            problems.push( { message: "Seam allowance along the fold must be 0", at: mid } );
+            return problems;
+        }
+
+        try {
+            this.unfoldedPolygon( pattern.getPatternEquivalentOfMM(0.5) );
+        } catch ( e ) {
+            problems.push( { message: e.message, at: mid } );
+        }
+
+        return problems;
+    }
+
+
+    //The straight edge this piece is cut on the fold of: { a, b } (points), or { problem, at }
+    foldLine()
+    {
+        const names = this.data.foldEdge;
+        if (( ! Array.isArray( names ) ) || ( names.length !== 2 ))
+            return { problem: "The fold edge must be two points" };
+
+        const n = this.detailNodes.length;
+        const index = names.map( name => this.detailNodes.findIndex( d => d.obj === name ) );
+        const missing = names.filter( ( name, i ) => index[i] < 0 );
+        if ( missing.length )
+            return { problem: "The fold edge point " + missing.join(" and ") + " isn't part of this piece" };
+
+        const nodes = index.map( i => this.detailNodes[i] );
+        if (( nodes[0].curveSegment ) || ( nodes[1].curveSegment ) || ( ! nodes[0].point ) || ( ! nodes[1].point ))
+            return { problem: "The fold edge must be between two points, not curves" };
+
+        const at = { x: ( nodes[0].point.x + nodes[1].point.x ) / 2, y: ( nodes[0].point.y + nodes[1].point.y ) / 2 };
+        if (( ( index[0] + 1 ) % n !== index[1] ) && ( ( index[1] + 1 ) % n !== index[0] ))
+            return { problem: "The fold edge must be two consecutive points of the piece", at: at };
+
+        return { a: nodes[0].point, b: nodes[1].point };
+    }
+
+
+    //The cutting polygon (as cuttingPolygon) of the whole piece, i.e. unfolded along its fold edge.
+    unfoldedPolygon( tolerance )
+    {
+        const fold = this.foldLine();
+        const ring = this.cuttingPolygon( tolerance );
+        const ax = fold.a.x, ay = fold.a.y, dx = fold.b.x - ax, dy = fold.b.y - ay, len = Math.hypot( dx, dy );
+        const side = p => ( dx * ( p[1] - ay ) - dy * ( p[0] - ax ) ) / len; //signed distance from the fold line
+        const eps = this.drawing.pattern.getPatternEquivalentOfMM(0.01);
+        const n = ring.length;
+
+        //The cutting line's edge along the fold: the longest edge with both ends on the fold line. 
+        let fold0 = -1, longest = 0;
+        for ( let i = 0; i < n; i++ )
+        {
+            const p = ring[i], q = ring[ ( i + 1 ) % n ];
+            if (( Math.abs( side( p ) ) <= eps ) && ( Math.abs( side( q ) ) <= eps ) && ( Math.hypot( q[0] - p[0], q[1] - p[1] ) > longest ))
+            {
+                fold0 = i;
+                longest = Math.hypot( q[0] - p[0], q[1] - p[1] );
+            }
+        }
+        if ( fold0 < 0 )
+            throw new Error( "The cutting line doesn't run along the fold" );
+
+        //From the end of the fold edge, around the piece to its start, without any other points along the fold at
+        //either end (they would be repeated by the mirror image).
+        let half = [];
+        for ( let i = 1; i <= n; i++ )
+            half.push( ring[ ( fold0 + i ) % n ] );
+        const onFold = p => Math.abs( side( p ) ) <= eps;
+        let first = 0, last = half.length - 1;
+        while (( first < last ) && onFold( half[ first + 1 ] ))
+            first++;
+        while (( last > first ) && onFold( half[ last - 1 ] ))
+            last--;
+        half = half.slice( first, last + 1 );
+
+        const sides = half.map( side ).filter( d => Math.abs( d ) > eps );
+        if ( sides.some( d => Math.sign( d ) !== Math.sign( sides[0] ) ) )
+            throw new Error( "The piece crosses its fold line" );
+
+        //Then back along the mirror image of the same points.
+        const reflect = function( p ) {
+            const t = ( ( p[0] - ax ) * dx + ( p[1] - ay ) * dy ) / ( len * len );
+            const fx = ax + t * dx, fy = ay + t * dy;
+            return [ 2 * fx - p[0], 2 * fy - p[1] ];
+        };
+        const mirrored = half.slice( 1, -1 ).reverse().map( reflect );
+        return half.concat( mirrored );
+    }
+
+
+    //An SVG transform that mirrors this piece across its fold line.
+    foldTransform()
+    {
+        const fold = this.foldLine();
+        const angle = Math.atan2( fold.b.y - fold.a.y, fold.b.x - fold.a.x ) * 180 / Math.PI;
+        return "translate(" + fold.a.x + "," + fold.a.y + ") rotate(" + angle + ") scale(1,-1) rotate(" + ( -angle ) + ") translate(" + ( -fold.a.x ) + "," + ( -fold.a.y ) + ")";
+    }
+
+
+    //A detached SVG group of the piece drawn as it is in the pattern, but with labels showing the given orientation
+    //(e.g. for its mirrored copy). Must have been drawn already.
+    drawCopy( orientation )
+    {
+        const svg = this.svg;
+        const node = document.createElementNS( "http://www.w3.org/2000/svg", "g" );
+        try {
+            this.svg = d3.select( node );
+            this.orientationOverride = orientation;
+            this.drawPiece( Object.assign( {}, this.lastEditorOptions, { thumbnail: false } ) );
+        } finally {
+            this.svg = svg;
+            this.orientationOverride = undefined;
+        }
+        node.querySelectorAll( "g.outline-warning" ).forEach( w => w.remove() );
+        return node;
+    }
+
+
     //Highlight the piece and circle each problem with its cutting line. These are for display only and are
     //removed from downloads.
     drawOutlineWarnings( g )
     {
         const check = this.checkCuttingOutline();
+        const problems = this.layoutProblems();
 
-        if ( check.problems.length === 0 )
+        if ( problems.length === 0 )
             return;
 
         const pattern = this.drawing.pattern;
@@ -1497,9 +1688,9 @@ class Piece {
                 .attr("stroke-width", 2 * px )
                 .attr("stroke-dasharray", ( 6 * px ) + "," + ( 3 * px ) )
                 .append("title")
-                .text( this.name + ": " + check.problems.map( p => p.message ).join(", ") );
+                .text( this.name + ": " + problems.map( p => p.message ).join(", ") );
 
-        for ( const p of check.problems )
+        for ( const p of problems )
         {
             if ( ! p.at )
                 continue;
@@ -1525,7 +1716,7 @@ class Piece {
         }
 
         //Problems without a location (e.g. the path not being closed) are shown by the piece name.
-        const unlocated = check.problems.filter( p => ! p.at );
+        const unlocated = problems.filter( p => ! p.at );
         if ( unlocated.length )
         {
             const bounds = new Bounds();
@@ -1647,6 +1838,7 @@ class Piece {
 
         const simplify = ( editorOptions.thumbnail ) && ( editorOptions.targetPiece === "all" );        
         const g = this.svg;
+        this.lastEditorOptions = editorOptions; //for drawCopy()
         g.selectAll().remove();
 
         if ( this.data.seamAllowance )

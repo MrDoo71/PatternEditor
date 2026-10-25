@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 
-  <title>Test - nesting for printing</title>
+  <title>Test - nesting for printing and material layout</title>
 
   <link rel="stylesheet" href="../../dist/css/kinoBootstrapCSS_ultra.css" type="text/css" />
   <link rel="stylesheet" href="../../faf660/css/all.min.css" type="text/css" />
@@ -35,21 +35,26 @@
       <div class="row">
         <a class="col-sm-12" style="font-size:12px; font-weight: normal" href="test.html">back to test menu</a>
         <h1 class="col-sm-12">
-          Nesting for printing
+          Nesting for printing and material layout
         </h1>
       </div>
       <p>
-        Arranges the pieces on a roll of paper of the given width, using as little of its length as possible (sparrow, running
-        in the browser in a Web Worker). Each piece in the layout is placed once and may be rotated to any angle.
-        Nesting normally refuses to start if any piece can't be included, e.g. because its cutting line fails the outline
-        check (see the <a href="test_outlines.html">outlines test</a>); at the time of writing "back top middle" does. So that
-        the rest can still be tested, this page sets <code>allowMissingPieces</code> and lays out the other pieces.
+        Arranges the pieces on a roll of the given width, using as little of its length as possible (sparrow, running
+        in the browser in a Web Worker). Pieces may be rotated to any angle.
+        For <b>printing</b>, each piece in the layout is placed once, as drawn, with rulers to check the print is 100%.
+        For the <b>material</b> layout, the pieces are as cut: L037's LEFT pieces each with a mirrored RIGHT copy
+        (<code>includeMirror</code>), labelled RIGHT and with readable text, and "back top middle" unfolded along its fold
+        edge ROBE_B - BE (<code>foldEdge</code>), so 17 pieces. The Pattern / Print layout / Material layout buttons above the
+        drawing are the same layouts as offered by the editor.
+        Nesting refuses to start if any piece can't be included, e.g. because its cutting line fails the outline
+        check (see the <a href="test_outlines.html">outlines test</a>) or it is too wide for the roll.
       </p>
 
       <h2>L037 Peignoir</h2>
       <div id="l037-graph" class="graph"></div>
 
       <form class="nest-controls" onsubmit="return false">
+        <label>Layout <select id="mode"><option value="print">Print</option><option value="material">Material</option></select></label>
         <label>Roll width (mm) <input id="width" type="number" value="914" min="100"></label>
         <label>Gap between pieces (mm) <input id="separation" type="number" value="3" min="0" step="0.5"></label>
         <label>Curve precision (mm) <input id="tolerance" type="number" value="0.5" min="0.01" step="0.1"></label>
@@ -90,7 +95,7 @@
     };
 
     const progress = function() {
-        status( "Nesting " + nesting.pieces.length + " pieces... length " + Math.round( nesting.length() ) + "mm, "
+        status( "Nesting " + nesting.pieceCount() + " pieces... length " + Math.round( nesting.length() ) + "mm, "
               + Math.round( 100 * nesting.density() ) + "% of the paper used, after " + ( nesting.elapsedMs / 1000 ).toFixed( 1 ) + "s." );
         showLayout();
     };
@@ -102,20 +107,24 @@
             status( "Stopped before a layout was found." );
             return;
         }
-        status( "Done: " + nesting.pieces.length + " pieces in " + Math.round( nesting.length() ) + "mm of a " + nesting.options.width + "mm roll ("
+        status( "Done: " + nesting.pieceCount() + " pieces in " + Math.round( nesting.length() ) + "mm of a " + nesting.options.width + "mm roll ("
               + Math.round( 100 * nesting.density() ) + "% used)." );
         showLayout();
         showChecks();
     };
 
+    $( "mode" ).onchange = function() {
+        $( "width" ).value = $( "mode" ).value === "material" ? 980 : 914;
+    };
+
     $( "start" ).onclick = function() {
         nesting = new Nesting( pattern, {
+            mode: $( "mode" ).value,
             width: Number( $( "width" ).value ),
             separation: Number( $( "separation" ).value ),
             tolerance: Number( $( "tolerance" ).value ),
             seconds: Number( $( "seconds" ).value ),
-            rulers: true,
-            allowMissingPieces: true //testing only
+            rulers: $( "mode" ).value === "print"
         } );
         $( "start" ).disabled = true;
         $( "stop" ).disabled = false;
@@ -187,8 +196,23 @@
             row.append( "td" ).text( description );
             row.append( "td" ).attr( "class", ok ? "pass" : "fail" ).text( ok ? "PASS" : "FAIL" );
         };
-        addCheck( "Every piece placed once: " + placed.length + " of " + items.length,
-                  placed.length === items.length && new Set( placed.map( p => p.item_id ) ).size === items.length );
+        addCheck( "Every piece placed (as many times as needed): " + placed.length + " of " + nesting.pieceCount(),
+                  placed.length === nesting.pieceCount() && items.every( i => placed.filter( p => p.item_id === i.id ).length === i.demand ) );
+        const kinds = k => nesting.copies.filter( c => c.kind === k ).length;
+        if ( nesting.options.mode === "material" )
+        {
+            const mirrorWanted = nesting.copies.filter( c => c.kind === "asDrawn" && c.piece.data.includeMirror ).length;
+            const foldWanted = nesting.copies.filter( c => c.piece.data.foldEdge ).length;
+            addCheck( "A mirrored copy of each piece with includeMirror: " + kinds( "mirror" ) + " of " + mirrorWanted, kinds( "mirror" ) === mirrorWanted );
+            addCheck( "Pieces on the fold unfolded: " + kinds( "unfolded" ) + " of " + foldWanted, kinds( "unfolded" ) === foldWanted );
+            //The mirrored copies' labels should say the opposite orientation.
+            const svg = document.querySelector( "#layout svg" );
+            const mirrorText = [ ...svg.querySelectorAll( "g.nested-piece.mirror text.patternlabel" ) ].map( t => t.textContent ).join( " " );
+            const drawnText = [ ...svg.querySelectorAll( "g.nested-piece.asDrawn text.patternlabel" ) ].map( t => t.textContent ).join( " " );
+            addCheck( "Mirrored copies are labelled RIGHT, drawn pieces LEFT", /RIGHT/.test( mirrorText ) && ! /LEFT/.test( mirrorText ) && /LEFT/.test( drawnText ) && ! /RIGHT/.test( drawnText ) );
+        }
+        else
+            addCheck( "Each piece once, as drawn", kinds( "asDrawn" ) === items.length );
         addCheck( "Within the roll: y " + minY.toFixed( 2 ) + " to " + maxY.toFixed( 2 ) + "mm of " + width + "mm, x " + minX.toFixed( 2 ) + " to " + maxX.toFixed( 2 ) + "mm of " + length.toFixed( 2 ) + "mm",
                   minY >= -tolerance && maxY <= width + tolerance && minX >= -tolerance && maxX <= length + tolerance );
         addCheck( "Smallest gap between pieces: " + smallestGap.toFixed( 2 ) + "mm (at least " + nesting.options.separation + "mm)",
