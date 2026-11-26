@@ -949,6 +949,12 @@ function doControls( graphdiv, editorOptions, pattern )
                                    + " " + pattern.getDate() + ".svg" );
         };
 
+        if ( editorOptions.targetPiece === "all" )
+        {
+            if ( typeof Worker === "function" )
+                doPrintLayoutControls( graphdiv, controls, editorOptions, pattern );
+        }
+
         //downloadLink
         controls.append("a") //"button" does not work
                 .attr("class", "btn btn-default download")
@@ -972,14 +978,11 @@ function doControls( graphdiv, editorOptions, pattern )
             };
 
             //downloadOutlinesLink
-            controls.append("a")
-                    .attr("class", "btn btn-default download-outlines")
-                    .html( '<i class="fa-solid fa-download"></i> Outlines' )
-                    .attr("title","Download just the cutting outlines, e.g. for nesting")
-                    .on("click", downloadOutlinesFunction );
-
-            if ( typeof Worker === "function" )
-                doPrintLayoutControls( graphdiv, controls, editorOptions, pattern );
+            //controls.append("a")
+            //        .attr("class", "btn btn-default download-outlines")
+            //        .html( '<i class="fa-solid fa-download"></i> Outlines' )
+            //        .attr("title","Download just the cutting outlines, e.g. for nesting")
+            //        .on("click", downloadOutlinesFunction );
         }
     }
 
