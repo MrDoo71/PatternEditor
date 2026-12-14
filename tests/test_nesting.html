@@ -44,7 +44,7 @@
         For <b>printing</b>, each piece in the layout is placed once, as drawn, with rulers to check the print is 100%.
         For the <b>material</b> layout, the pieces are as cut: L037's LEFT pieces each with a mirrored RIGHT copy
         (<code>includeMirror</code>), labelled RIGHT and with readable text, and "back top middle" unfolded along its fold
-        edge ROBE_B - BE (<code>foldEdge</code>), so 17 pieces. The Pattern / Print layout / Material layout buttons above the
+        edge ROBE_B - BE (<code>foldEdgeStart</code>, <code>foldEdgeEnd</code>), so 17 pieces. The Pattern / Print layout / Material layout buttons above the
         drawing are the same layouts as offered by the editor.
         Nesting refuses to start if any piece can't be included, e.g. because its cutting line fails the outline
         check (see the <a href="test_outlines.html">outlines test</a>) or it is too wide for the roll.
@@ -85,7 +85,7 @@
         $( "layout" ).replaceChildren( svg );
         const a = $( "download" );
         a.href = "data:image/svg+xml;charset=utf-8," + encodeURIComponent( nesting.layoutSVGString() );
-        a.download = pattern.patternNumberAndName + " print layout " + nesting.options.width + "mm " + pattern.getDate() + ".svg";
+        a.download = pattern.patternNumberAndName + " " + nesting.options.mode + " layout " + nesting.options.width + "mm " + pattern.getDate() + ".svg";
         a.style.display = "";
     };
 
@@ -96,7 +96,7 @@
 
     const progress = function() {
         status( "Nesting " + nesting.pieceCount() + " pieces... length " + Math.round( nesting.length() ) + "mm, "
-              + Math.round( 100 * nesting.density() ) + "% of the paper used, after " + ( nesting.elapsedMs / 1000 ).toFixed( 1 ) + "s." );
+              + Math.round( 100 * nesting.density() ) + "% used, after " + ( nesting.elapsedMs / 1000 ).toFixed( 1 ) + "s." );
         showLayout();
     };
 
@@ -202,7 +202,7 @@
         if ( nesting.options.mode === "material" )
         {
             const mirrorWanted = nesting.copies.filter( c => c.kind === "asDrawn" && c.piece.data.includeMirror ).length;
-            const foldWanted = nesting.copies.filter( c => c.piece.data.foldEdge ).length;
+            const foldWanted = nesting.copies.filter( c => c.piece.isOnFold() ).length;
             addCheck( "A mirrored copy of each piece with includeMirror: " + kinds( "mirror" ) + " of " + mirrorWanted, kinds( "mirror" ) === mirrorWanted );
             addCheck( "Pieces on the fold unfolded: " + kinds( "unfolded" ) + " of " + foldWanted, kinds( "unfolded" ) === foldWanted );
             //The mirrored copies' labels should say the opposite orientation.
@@ -210,6 +210,20 @@
             const mirrorText = [ ...svg.querySelectorAll( "g.nested-piece.mirror text.patternlabel" ) ].map( t => t.textContent ).join( " " );
             const drawnText = [ ...svg.querySelectorAll( "g.nested-piece.asDrawn text.patternlabel" ) ].map( t => t.textContent ).join( " " );
             addCheck( "Mirrored copies are labelled RIGHT, drawn pieces LEFT", /RIGHT/.test( mirrorText ) && ! /LEFT/.test( mirrorText ) && /LEFT/.test( drawnText ) && ! /RIGHT/.test( drawnText ) );
+            //An unfolded piece has its labels and grainline once, but its text along curves on both halves.
+            for ( const g of svg.querySelectorAll( "g.nested-piece.unfolded" ) )
+            {
+                const copy = nesting.copies.find( c => c.kind === "unfolded" );
+                const drawn = copy.piece.svg.node();
+                const count = ( e, selector ) => e.querySelectorAll( selector ).length;
+                const name = copy.piece.name;
+                addCheck( name + ": labels once (" + count( g, "text.patternlabel" ) + " of " + count( drawn, "text.patternlabel" ) + ")",
+                          count( g, "text.patternlabel" ) === count( drawn, "text.patternlabel" ) );
+                addCheck( name + ": grainline once (" + count( g, "line.grainline" ) + ")", count( g, "line.grainline" ) === count( drawn, "line.grainline" ) );
+                addCheck( name + ": text along curves on both halves (" + count( g, "text.alongPath" ) + ", twice " + count( drawn, "text.alongPath" ) + ")",
+                          count( g, "text.alongPath" ) === 2 * count( drawn, "text.alongPath" ) );
+                addCheck( name + ": one cutting line", count( g, "path.seamallowance" ) === 1 );
+            }
         }
         else
             addCheck( "Each piece once, as drawn", kinds( "asDrawn" ) === items.length );

@@ -7,8 +7,8 @@
 //Two modes:
 //  print: each piece in the layout is placed once, as drawn (a piece on the fold as the half that is drawn), e.g. to
 //         print the pattern pieces onto a roll of paper.
-//  material: the pieces as cut from the material: a piece on the fold (foldEdge) unfolded into the whole piece, a
-//         piece with includeMirror also as its mirror image (e.g. the RIGHT for a LEFT, labelled as such), and
+//  material: the pieces as cut from the material: a piece on the fold (foldEdgeStart/End) unfolded into the whole
+//         piece, a piece with includeMirror also as its mirror image (e.g. the RIGHT for a LEFT, labelled as such), and
 //         each quantity times. 
 //Pieces may be rotated to any angle, but are never mirrored except as above.
 //
@@ -63,7 +63,7 @@ class Nesting {
             const mirrored = () => polygon.map( pt => [ -pt[0], pt[1] ] ).reverse();
             const demand = material ? Math.max( 1, Math.round( Number( p.data.quantity ) || 1 ) ) : 1;
             const copies = ! material              ? [ { kind: "asDrawn", polygon: polygon } ]
-                         : p.data.foldEdge         ? [ { kind: "unfolded", polygon: p.unfoldedPolygon( tolerance ) } ]
+                         : p.isOnFold()            ? [ { kind: "unfolded", polygon: p.unfoldedPolygon( tolerance ) } ]
                          : p.data.includeMirror    ? [ { kind: "asDrawn", polygon: polygon }, { kind: "mirror", polygon: mirrored() } ]
                          :                           [ { kind: "asDrawn", polygon: polygon } ];
 
@@ -220,6 +220,11 @@ class Nesting {
         end.setAttribute( "stroke-dasharray", round( 5 * unitsPerMM ) + "," + round( 5 * unitsPerMM ) );
         svg.appendChild( end );
 
+        //Markers (e.g. grainline arrows) that the pieces refer to.
+        const defs = this.copies[0]?.piece.svg?.node().ownerSVGElement?.querySelector( "defs" );
+        if ( defs )
+            svg.appendChild( defs.cloneNode( true ) );
+
         if ( this.options.rulers )
             drawRulers( pattern, width - margin, length - margin, d3.select( svg ), { x: margin, y: margin } );
 
@@ -260,7 +265,7 @@ class Nesting {
 
         if ( copy.kind === "mirror" )
         {
-            g = Nesting.mirrorWithReadableText( piece.drawCopy( Piece.oppositeOrientation( piece.data.orientation ) ) );
+            g = Nesting.mirrorWithReadableText( piece.drawCopy( true ), "scale(-1,1)", p => [ -p[0], p[1] ] );
         }
         else
         {
@@ -278,16 +283,17 @@ class Nesting {
     }
 
 
-    //The drawn piece plus its mirror image across its fold edge, as a single piece. The mirrored half has no text
-    //(that is on the drawn half), and the two cutting lines are replaced by the cutting line of the whole piece.
+    //The drawn piece plus its mirror image across its fold edge, as a single piece. The mirrored half keeps its text
+    //along curves and lengths (readable), but not the labels or grainline, which are once for the whole piece on the
+    //drawn half. The two cutting lines are replaced by the cutting line of the whole piece.
     static unfold( piece, half )
     {
         const ns = "http://www.w3.org/2000/svg";
         const g = document.createElementNS( ns, "g" );
-        const other = half.cloneNode( true );
-        other.querySelectorAll( "text, path[visibility='hidden']" ).forEach( e => e.remove() );
-        other.querySelectorAll( "[id]" ).forEach( e => e.removeAttribute( "id" ) );
-        other.setAttribute( "transform", piece.foldTransform() );
+        let other = half.cloneNode( true );
+        other.querySelectorAll( "text.patternlabel, line.grainline" ).forEach( e => e.remove() );
+        Nesting.renameIds( other, "fold-" );
+        other = Nesting.mirrorWithReadableText( other, piece.foldTransform(), p => piece.reflectAcrossFold( p ) );
 
         const cuttingLineClass = piece.data.seamAllowance ? "seamallowance" : "seamline";
         const cuttingLine = half.querySelector( "path." + cuttingLineClass )?.cloneNode( false );
@@ -308,17 +314,19 @@ class Nesting {
     }
 
 
-    //Mirror a drawn piece left to right (x -> -x), keeping its text readable rather than back to front.
+    //Mirror a drawn piece, keeping its text readable rather than back to front.
+    //  transform: the SVG transform of the mirror, e.g. "scale(-1,1)" for left to right
+    //  reflect: the same mirror applied to a point [x,y]
     //  Text placed at a point (labels, lengths): flipped back about its own anchor, and aligned to the other end so
     //  that it stays within the mirrored piece.
     //  Text along a path (labels along seam lines): moved out of the mirror onto a mirrored copy of its path, reversed
-    //  so that it still reads left to right and stays on the same side of the line.
-    static mirrorWithReadableText( piece )
+    //  so that it still reads forwards and stays on the same side of the line.
+    static mirrorWithReadableText( piece, transform, reflect )
     {
         const ns = "http://www.w3.org/2000/svg", xlink = "http://www.w3.org/1999/xlink";
         const g = document.createElementNS( ns, "g" );
         const upright = document.createElementNS( ns, "g" );
-        piece.setAttribute( "transform", "scale(-1,1)" );
+        piece.setAttribute( "transform", transform );
         g.appendChild( piece );
         g.appendChild( upright );
 
@@ -336,7 +344,7 @@ class Nesting {
                 }
                 const mirroredGuide = guide.cloneNode( false );
                 mirroredGuide.setAttribute( "id", guide.getAttribute( "id" ) + "-mirrored" );
-                mirroredGuide.setAttribute( "d", Nesting.mirrorAndReversePath( guide.getAttribute( "d" ) ) );
+                mirroredGuide.setAttribute( "d", Nesting.mirrorAndReversePath( guide.getAttribute( "d" ), reflect ) );
                 textPath.setAttributeNS( xlink, "xlink:href", "#" + mirroredGuide.getAttribute( "id" ) );
                 upright.appendChild( mirroredGuide );
                 upright.appendChild( text );
@@ -353,8 +361,9 @@ class Nesting {
     }
 
 
-    //A path (absolute M, L and C, as used for labels along paths) mirrored left to right (x -> -x) and reversed.
-    static mirrorAndReversePath( d )
+    //A path (absolute M, L and C, as used for labels along paths) mirrored (by reflect, see mirrorWithReadableText)
+    //and reversed.
+    static mirrorAndReversePath( d, reflect )
     {
         const segments = [];
         let current;
@@ -373,7 +382,7 @@ class Nesting {
                 current = [ c.v[4], c.v[5] ];
             }
         }
-        const xy = p => ( -p[0] ) + "," + p[1];
+        const xy = p => reflect( p ).join(",");
         let path = "M" + xy( current );
         for ( const s of segments.reverse() )
             path += s.c1 ? " C" + xy( s.c2 ) + " " + xy( s.c1 ) + " " + xy( s.from ) : " L" + xy( s.from );

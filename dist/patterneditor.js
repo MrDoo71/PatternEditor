@@ -5085,7 +5085,7 @@ class Piece {
                 text=text.replace( "%pAnnotation%", panel.annotation );
 
             if ( text.includes( "%wOnFold%" ) )
-                text=text.replace( "%wOnFold%", ( this.data.foldEdge || panel.onFold ) ? "on fold" : "" );
+                text=text.replace( "%wOnFold%", ( this.isOnFold() || panel.onFold ) ? "on fold" : "" );
 
             if ( text.includes( "%pFoldPosition%" ) )
                 text=text.replace( "%pFoldPosition%", panel.foldPosition );
@@ -5326,28 +5326,55 @@ class Piece {
     }
 
 
-    //The orientation shown on labels (%pOrientation%): the piece's own LEFT/RIGHT, or (for files from older versions
-    //and Seamly2D) the label data's - unless the piece is on the fold, so neither left nor right.
-    //orientationOverride is set while drawing the mirrored copy.
+    //The orientation shown on labels (%pOrientation%): the label data's free text, or while drawing the mirrored
+    //copy (drawingMirroredCopy) its mirror image.
     labelOrientation( panel )
     {
-        if ( this.orientationOverride !== undefined )
-            return this.orientationOverride;
-        if ( this.data.orientation !== undefined )
-            return this.data.orientation;
-        return this.data.foldEdge ? "" : ( panel?.orientation ?? "" );
+        const orientation = panel?.orientation ?? "";
+        return this.drawingMirroredCopy ? Piece.mirroredOrientation( orientation ) : orientation;
     }
 
 
-    //The opposite of LEFT/RIGHT.
-    static oppositeOrientation( orientation )
+    //The orientation text for the mirror image of a piece: left and right swapped (e.g. LEFT -> RIGHT, Left -> Right),
+    //or if the text has neither, e.g. it is in another language, marked as mirrored.
+    static mirroredOrientation( orientation )
     {
-        return orientation === "LEFT" ? "RIGHT" : orientation === "RIGHT" ? "LEFT" : orientation;
+        if ( ! orientation )
+            return orientation;
+
+        if ( ! /left|right/i.test( orientation ) )
+            return orientation + " (mirrored)";
+
+        return orientation.replace( /left|right/gi, function( word ) {
+            const other = word.toLowerCase() === "left" ? "right" : "left";
+            if ( word === word.toUpperCase() )
+                return other.toUpperCase();
+            if ( word[0] === word[0].toUpperCase() )
+                return other[0].toUpperCase() + other.substring(1);
+            return other;
+        });
+    }
+
+
+    //The two points of the edge this piece is cut on the fold of, or undefined if it isn't. 
+    //From foldEdgeStart and foldEdgeEnd, or (as first tried) foldEdge: [ start, end ].
+    foldEdgeNames()
+    {
+        const data = this.data;
+        if (( data.foldEdgeStart !== undefined ) || ( data.foldEdgeEnd !== undefined ))
+            return [ data.foldEdgeStart, data.foldEdgeEnd ];
+        return data.foldEdge;
+    }
+
+
+    isOnFold()
+    {
+        return this.foldEdgeNames() !== undefined;
     }
 
 
     //Everything that would stop this piece being laid out: problems with its cutting line, and with the layout
-    //settings (orientation, includeMirror, foldEdge). [ { message, at } ]
+    //settings (includeMirror, fold edge). [ { message, at } ]
     layoutProblems()
     {
         if ( this.ignore )
@@ -5357,23 +5384,21 @@ class Piece {
     }
 
 
-    //Check the piece's layout settings:
-    //  orientation: "LEFT", "RIGHT" or absent
-    //  includeMirror: true if the material layout also needs the mirror image (e.g. the RIGHT for a LEFT)
-    //  foldEdge: [ nodeName, nodeName ] two consecutive points of the piece, the straight edge it is cut on the fold of
+    //Check the piece's layout settings (at most one of):
+    //  includeMirror: true if the material layout also needs its mirror image (e.g. the right for a left)
+    //  foldEdgeStart, foldEdgeEnd: two consecutive points of the piece, the straight edge it is cut on the fold of
     checkLayoutSettings()
     {
         const problems = [];
         const data = this.data;
 
-        if (( data.orientation !== undefined ) && ( data.orientation !== "" ) && ( data.orientation !== "LEFT" ) && ( data.orientation !== "RIGHT" ))
-            problems.push( { message: "Orientation must be LEFT or RIGHT, not " + data.orientation } );
-
-        if ( data.includeMirror && ( data.orientation !== "LEFT" ) && ( data.orientation !== "RIGHT" ) )
-            problems.push( { message: "A piece with a mirrored copy must be LEFT or RIGHT" } );
-
-        if ( data.foldEdge === undefined )
+        if ( ! this.isOnFold() )
+        {
+            //e.g. imported from Seamly2D, which records that a piece is on the fold, but not where. 
+            if ( this.dataPanels?.some( panel => ( panel.type === "Data" ) && panel.onFold ) )
+                problems.push( { message: "On fold (in the label data), but no fold edge has been chosen" } );
             return problems;
+        }
 
         if ( data.includeMirror )
             problems.push( { message: "A piece on the fold can't also have a mirrored copy" } );
@@ -5414,9 +5439,9 @@ class Piece {
     //The straight edge this piece is cut on the fold of: { a, b } (points), or { problem, at }
     foldLine()
     {
-        const names = this.data.foldEdge;
-        if (( ! Array.isArray( names ) ) || ( names.length !== 2 ))
-            return { problem: "The fold edge must be two points" };
+        const names = this.foldEdgeNames();
+        if (( ! Array.isArray( names ) ) || ( names.length !== 2 ) || ( ! names[0] ) || ( ! names[1] ))
+            return { problem: "The fold edge needs both a start and an end point" };
 
         const n = this.detailNodes.length;
         const index = names.map( name => this.detailNodes.findIndex( d => d.obj === name ) );
@@ -5478,13 +5503,19 @@ class Piece {
             throw new Error( "The piece crosses its fold line" );
 
         //Then back along the mirror image of the same points.
-        const reflect = function( p ) {
-            const t = ( ( p[0] - ax ) * dx + ( p[1] - ay ) * dy ) / ( len * len );
-            const fx = ax + t * dx, fy = ay + t * dy;
-            return [ 2 * fx - p[0], 2 * fy - p[1] ];
-        };
-        const mirrored = half.slice( 1, -1 ).reverse().map( reflect );
+        const mirrored = half.slice( 1, -1 ).reverse().map( p => this.reflectAcrossFold( p ) );
         return half.concat( mirrored );
+    }
+
+
+    //The mirror image of a point [x,y] across the fold line.
+    reflectAcrossFold( p )
+    {
+        const fold = this.foldLine();
+        const ax = fold.a.x, ay = fold.a.y, dx = fold.b.x - ax, dy = fold.b.y - ay;
+        const t = ( ( p[0] - ax ) * dx + ( p[1] - ay ) * dy ) / ( dx * dx + dy * dy );
+        const fx = ax + t * dx, fy = ay + t * dy;
+        return [ 2 * fx - p[0], 2 * fy - p[1] ];
     }
 
 
@@ -5497,19 +5528,19 @@ class Piece {
     }
 
 
-    //A detached SVG group of the piece drawn as it is in the pattern, but with labels showing the given orientation
-    //(e.g. for its mirrored copy). Must have been drawn already.
-    drawCopy( orientation )
+    //A detached SVG group of the piece drawn as it is in the pattern. For its mirrored copy, labels show the mirrored
+    //orientation (but it is not itself mirrored). Must have been drawn already.
+    drawCopy( forMirroredCopy )
     {
         const svg = this.svg;
         const node = document.createElementNS( "http://www.w3.org/2000/svg", "g" );
         try {
             this.svg = d3.select( node );
-            this.orientationOverride = orientation;
+            this.drawingMirroredCopy = !! forMirroredCopy;
             this.drawPiece( Object.assign( {}, this.lastEditorOptions, { thumbnail: false } ) );
         } finally {
             this.svg = svg;
-            this.orientationOverride = undefined;
+            this.drawingMirroredCopy = false;
         }
         node.querySelectorAll( "g.outline-warning" ).forEach( w => w.remove() );
         return node;
@@ -10073,8 +10104,8 @@ class Expression {
 //Two modes:
 //  print: each piece in the layout is placed once, as drawn (a piece on the fold as the half that is drawn), e.g. to
 //         print the pattern pieces onto a roll of paper.
-//  material: the pieces as cut from the material: a piece on the fold (foldEdge) unfolded into the whole piece, a
-//         piece with includeMirror also as its mirror image (e.g. the RIGHT for a LEFT, labelled as such), and
+//  material: the pieces as cut from the material: a piece on the fold (foldEdgeStart/End) unfolded into the whole
+//         piece, a piece with includeMirror also as its mirror image (e.g. the RIGHT for a LEFT, labelled as such), and
 //         each quantity times. 
 //Pieces may be rotated to any angle, but are never mirrored except as above.
 //
@@ -10129,7 +10160,7 @@ class Nesting {
             const mirrored = () => polygon.map( pt => [ -pt[0], pt[1] ] ).reverse();
             const demand = material ? Math.max( 1, Math.round( Number( p.data.quantity ) || 1 ) ) : 1;
             const copies = ! material              ? [ { kind: "asDrawn", polygon: polygon } ]
-                         : p.data.foldEdge         ? [ { kind: "unfolded", polygon: p.unfoldedPolygon( tolerance ) } ]
+                         : p.isOnFold()            ? [ { kind: "unfolded", polygon: p.unfoldedPolygon( tolerance ) } ]
                          : p.data.includeMirror    ? [ { kind: "asDrawn", polygon: polygon }, { kind: "mirror", polygon: mirrored() } ]
                          :                           [ { kind: "asDrawn", polygon: polygon } ];
 
@@ -10286,6 +10317,11 @@ class Nesting {
         end.setAttribute( "stroke-dasharray", round( 5 * unitsPerMM ) + "," + round( 5 * unitsPerMM ) );
         svg.appendChild( end );
 
+        //Markers (e.g. grainline arrows) that the pieces refer to.
+        const defs = this.copies[0]?.piece.svg?.node().ownerSVGElement?.querySelector( "defs" );
+        if ( defs )
+            svg.appendChild( defs.cloneNode( true ) );
+
         if ( this.options.rulers )
             drawRulers( pattern, width - margin, length - margin, d3.select( svg ), { x: margin, y: margin } );
 
@@ -10326,7 +10362,7 @@ class Nesting {
 
         if ( copy.kind === "mirror" )
         {
-            g = Nesting.mirrorWithReadableText( piece.drawCopy( Piece.oppositeOrientation( piece.data.orientation ) ) );
+            g = Nesting.mirrorWithReadableText( piece.drawCopy( true ), "scale(-1,1)", p => [ -p[0], p[1] ] );
         }
         else
         {
@@ -10344,16 +10380,17 @@ class Nesting {
     }
 
 
-    //The drawn piece plus its mirror image across its fold edge, as a single piece. The mirrored half has no text
-    //(that is on the drawn half), and the two cutting lines are replaced by the cutting line of the whole piece.
+    //The drawn piece plus its mirror image across its fold edge, as a single piece. The mirrored half keeps its text
+    //along curves and lengths (readable), but not the labels or grainline, which are once for the whole piece on the
+    //drawn half. The two cutting lines are replaced by the cutting line of the whole piece.
     static unfold( piece, half )
     {
         const ns = "http://www.w3.org/2000/svg";
         const g = document.createElementNS( ns, "g" );
-        const other = half.cloneNode( true );
-        other.querySelectorAll( "text, path[visibility='hidden']" ).forEach( e => e.remove() );
-        other.querySelectorAll( "[id]" ).forEach( e => e.removeAttribute( "id" ) );
-        other.setAttribute( "transform", piece.foldTransform() );
+        let other = half.cloneNode( true );
+        other.querySelectorAll( "text.patternlabel, line.grainline" ).forEach( e => e.remove() );
+        Nesting.renameIds( other, "fold-" );
+        other = Nesting.mirrorWithReadableText( other, piece.foldTransform(), p => piece.reflectAcrossFold( p ) );
 
         const cuttingLineClass = piece.data.seamAllowance ? "seamallowance" : "seamline";
         const cuttingLine = half.querySelector( "path." + cuttingLineClass )?.cloneNode( false );
@@ -10374,17 +10411,19 @@ class Nesting {
     }
 
 
-    //Mirror a drawn piece left to right (x -> -x), keeping its text readable rather than back to front.
+    //Mirror a drawn piece, keeping its text readable rather than back to front.
+    //  transform: the SVG transform of the mirror, e.g. "scale(-1,1)" for left to right
+    //  reflect: the same mirror applied to a point [x,y]
     //  Text placed at a point (labels, lengths): flipped back about its own anchor, and aligned to the other end so
     //  that it stays within the mirrored piece.
     //  Text along a path (labels along seam lines): moved out of the mirror onto a mirrored copy of its path, reversed
-    //  so that it still reads left to right and stays on the same side of the line.
-    static mirrorWithReadableText( piece )
+    //  so that it still reads forwards and stays on the same side of the line.
+    static mirrorWithReadableText( piece, transform, reflect )
     {
         const ns = "http://www.w3.org/2000/svg", xlink = "http://www.w3.org/1999/xlink";
         const g = document.createElementNS( ns, "g" );
         const upright = document.createElementNS( ns, "g" );
-        piece.setAttribute( "transform", "scale(-1,1)" );
+        piece.setAttribute( "transform", transform );
         g.appendChild( piece );
         g.appendChild( upright );
 
@@ -10402,7 +10441,7 @@ class Nesting {
                 }
                 const mirroredGuide = guide.cloneNode( false );
                 mirroredGuide.setAttribute( "id", guide.getAttribute( "id" ) + "-mirrored" );
-                mirroredGuide.setAttribute( "d", Nesting.mirrorAndReversePath( guide.getAttribute( "d" ) ) );
+                mirroredGuide.setAttribute( "d", Nesting.mirrorAndReversePath( guide.getAttribute( "d" ), reflect ) );
                 textPath.setAttributeNS( xlink, "xlink:href", "#" + mirroredGuide.getAttribute( "id" ) );
                 upright.appendChild( mirroredGuide );
                 upright.appendChild( text );
@@ -10419,8 +10458,9 @@ class Nesting {
     }
 
 
-    //A path (absolute M, L and C, as used for labels along paths) mirrored left to right (x -> -x) and reversed.
-    static mirrorAndReversePath( d )
+    //A path (absolute M, L and C, as used for labels along paths) mirrored (by reflect, see mirrorWithReadableText)
+    //and reversed.
+    static mirrorAndReversePath( d, reflect )
     {
         const segments = [];
         let current;
@@ -10439,7 +10479,7 @@ class Nesting {
                 current = [ c.v[4], c.v[5] ];
             }
         }
-        const xy = p => ( -p[0] ) + "," + p[1];
+        const xy = p => reflect( p ).join(",");
         let path = "M" + xy( current );
         for ( const s of segments.reverse() )
             path += s.c1 ? " C" + xy( s.c2 ) + " " + xy( s.c1 ) + " " + xy( s.from ) : " L" + xy( s.from );
